@@ -59,6 +59,24 @@ const reversed = (loop) => [...loop].reverse();
 
 const shoelace = (loop) => Math.abs(signedArea2D(loop));
 
+// The common part of two convex loops (Sutherland-Hodgman against `clip`,
+// counter-clockwise), for the area two overlapping holes remove together.
+function convexIntersection(subject, clip) {
+  let out = subject;
+  for (let i = 0; i < clip.length && out.length; i++) {
+    const a = clip[i], b = clip[(i + 1) % clip.length];
+    const side = (p) => (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    const input = out;
+    out = [];
+    for (let k = 0; k < input.length; k++) {
+      const p = input[k], q = input[(k + 1) % input.length], sp = side(p), sq = side(q);
+      if (sp >= 0) out.push(p);
+      if ((sp >= 0) !== (sq >= 0)) { const t = sp / (sp - sq); out.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]); }
+    }
+  }
+  return out;
+}
+
 test('corpus baseline: the flat patch and the generated loops are what they claim to be', () => {
   const srf = flatPatch(100, 100);
   const tris = tessellateTrimmedSurface(srf, ngon(4, 0.5, 0.5, 0.5), 8, 8, []);
@@ -203,7 +221,10 @@ test('torture (holes): two holes at once — neither swallows the other, and any
         let out;
         try { out = tessellateCapturingWarnings(srf, outer, res, [a, b]); } catch { continue; }
         const got = tessellationArea(out.tris);
-        const want = (shoelace(outer) - shoelace(a) - shoelace(b)) * scale;
+        // Two holes that overlap remove their union: the region is where the
+        // outer winds and no hole does.
+        const common = convexIntersection(reversed(a), reversed(b));
+        const want = (shoelace(outer) - shoelace(a) - shoelace(b) + (common.length >= 3 ? shoelace(common) : 0)) * scale;
         const rel = Math.abs(got - want) / want;
         cases++;
         if (rel < 1e-9) exact++;

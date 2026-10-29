@@ -585,10 +585,14 @@ export function pointFromRhino(p) {
 // importing a surface evaluator.
 function polylineCurve(rhino, points) {
   const pl = new rhino.Polyline();
-  for (const p of points) pl.add(p[0], p[1], p.length > 2 ? p[2] : 0);
+  // A zero-length segment makes the whole ON_PolylineCurve invalid, so a point
+  // equal to the one before it is not added.
+  const same = (a, b) => a[0] === b[0] && a[1] === b[1] && (a.length > 2 ? a[2] : 0) === (b.length > 2 ? b[2] : 0);
+  let last = null;
+  for (const p of points) { if (last && same(p, last)) continue; pl.add(p[0], p[1], p.length > 2 ? p[2] : 0); last = p; }
   // Closed loops are stored without the repeated first point everywhere in
   // this project; a trim curve must actually close, so it is added here.
-  pl.add(points[0][0], points[0][1], points[0].length > 2 ? points[0][2] : 0);
+  if (!same(points[0], last)) pl.add(points[0][0], points[0][1], points[0].length > 2 ? points[0][2] : 0);
   return pl.toPolylineCurve ? pl.toPolylineCurve() : new rhino.PolylineCurve(pl);
 }
 

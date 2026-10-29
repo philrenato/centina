@@ -1261,8 +1261,22 @@ function gridPointsNearSegment(grid, a, b, len, searchTol = 0) {
   // so it carries no quarter-cell sampling error to allow for.
   const reach = searchTol + (len > 0 ? size * 0.25 : 0);
   const r = Math.max(1, Math.ceil(reach / size));
-  const seen = new Set();
   const out = [];
+  // A search band many cells wide would probe (2r+1)^3 cells at every step —
+  // millions on a curved seam whose band is far wider than the mean edge. When
+  // that outnumbers the grid's own buckets, the buckets inside the segment's
+  // swept box are the same superset, read once each.
+  if ((steps + 1) * (2 * r + 1) ** 3 > map.size) {
+    const lo = [0, 1, 2].map((k) => Math.floor((Math.min(a[k], b[k]) - reach) / size) - 1);
+    const hi = [0, 1, 2].map((k) => Math.floor((Math.max(a[k], b[k]) + reach) / size) + 1);
+    for (const [key, bucket] of map) {
+      const c = key.split('|');
+      const x = +c[0], y = +c[1], z = +c[2];
+      if (x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1] && z >= lo[2] && z <= hi[2]) for (const p of bucket) out.push(p);
+    }
+    return out;
+  }
+  const seen = new Set();
   for (let s = 0; s <= steps; s++) {
     const t = s / steps;
     const cx = Math.floor((a[0] + (b[0] - a[0]) * t) / size);

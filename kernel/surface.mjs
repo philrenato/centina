@@ -6,7 +6,7 @@
 // Surface derivatives (A4.4, for shading normals / isocurve tangents) are in
 // curvature.mjs (surfaceDerivs).
 
-import { findSpan, basisFuns, dersBasisFuns } from './basis.mjs';
+import { findSpan, basisFuns, basisFunsInto, dersBasisFuns } from './basis.mjs';
 
 function toHomogeneousNet(ctrlNet) {
   return ctrlNet.map(row => row.map(([x, y, z, w]) => [x * w, y * w, z * w, w]));
@@ -547,6 +547,51 @@ export function closestPointOnSurface(srf, targetPt, opts = {}) {
     const got = refineFrom(seed);
     if (!best || got.distSq < best.distSq) best = got;
   }
+  /* A sharp corner inside the surface stops the search on the wrong side of it.
+     An extrusion of a profile with corners is one surface whose corners are knots
+     of full multiplicity: the surface is only C0 there, and a descent cannot turn
+     the corner. A seed on the neighbouring span either runs to the knot and stops
+     (from that side the surface only leads away) or settles on a true local
+     minimum of the neighbouring span. Measured on a capped extrude of lines and a
+     sketch curve: a vertex on line B-C read 4.0625mm off its own wall (the
+     distance to corner C), and points on the curve just past corner F read up to
+     15.87mm off it (their perpendicular feet on line E-F, half a span short of
+     the corner); the solid exported as loose surfaces. So unless the answer
+     already lies on the surface, every corner knot is descended from again, from
+     just either side of it, keeping the nearest. Only extrusions of cornered
+     profiles have such knots, and a point on the surface pays nothing. */
+  const kinksOf = (knots, deg) => {
+    const lo = knots[deg], hi = knots[knots.length - 1 - deg], eps = (hi - lo) * 1e-9, out = [];
+    for (let i = deg + 1; i < knots.length - deg - 1;) {
+      let j = i;
+      while (j + 1 < knots.length && Math.abs(knots[j + 1] - knots[i]) <= eps) j++;
+      if (j - i + 1 >= deg && knots[i] > lo + eps && knots[i] < hi - eps) out.push(knots[i]);
+      i = j + 1;
+    }
+    return out;
+  };
+  const kinksU = srf.degU > 0 ? kinksOf(srf.knotsU, srf.degU) : [];
+  const kinksV = srf.degV > 0 ? kinksOf(srf.knotsV, srf.degV) : [];
+  // "On the surface" in the net's own scale: a billionth of its extent.
+  let onSurfSq = 0;
+  if (kinksU.length || kinksV.length) {
+    let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (const row of srf.ctrlNet) for (const q of row) for (let k = 0; k < 3; k++) { if (q[k] < lo[k]) lo[k] = q[k]; if (q[k] > hi[k]) hi[k] = q[k]; }
+    onSurfSq = (Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) * 1e-9) ** 2;
+  }
+  if ((kinksU.length || kinksV.length) && best.distSq > onSurfSq) {
+    const hu = (uMax - uMin) * 1e-6, hv = (vMax - vMin) * 1e-6;
+    const start = best;
+    const nudges = [];
+    for (const k of kinksU) nudges.push([k - hu, start.v], [k + hu, start.v]);
+    for (const k of kinksV) nudges.push([start.u, k - hv], [start.u, k + hv]);
+    for (const [u0, v0] of nudges) {
+      const u = wrapParam(u0, uMin, uMax, closedU), v = wrapParam(v0, vMin, vMax, closedV);
+      const got = refineFrom({ u, v, d: distSq(surfacePoint(srf, u, v)) });
+      if (got.distSq < best.distSq * (1 - 1e-9) - 1e-18) best = got;
+      if (best.distSq <= onSurfSq) break;
+    }
+  }
   return best;
 }
 
@@ -794,11 +839,16 @@ export function tessellationGridResolution(srf, uRes, vRes, opts = {}) {
      that is already straight. Each direction is allowed a sagitta proportional
      to its own extent, which is what makes the result scale-invariant.
 
+     `absTolerance` (model units) is a floor under the relative target: a
+     scale-invariant target asks a 2 mm face for the grid of a 200 mm one,
+     resolving sags far below anything drawn.
+
      Neither mode returns a count higher than the one handed in. */
   const relTol = opts.relTolerance == null ? 0 : opts.relTolerance;
+  const absTol = opts.absTolerance == null ? 0 : opts.absTolerance;
   const relative = relTol > 0 && lenU > 0 && lenV > 0;
-  const tolU = relative ? lenU * relTol : Math.max(devU * (su / uRes) ** 2, devV * (sv / vRes) ** 2, devT * (su / uRes) * (sv / vRes));
-  const tolV = relative ? lenV * relTol : tolU;
+  const tolU = relative ? Math.max(lenU * relTol, absTol) : Math.max(devU * (su / uRes) ** 2, devV * (sv / vRes) ** 2, devT * (su / uRes) * (sv / vRes));
+  const tolV = relative ? Math.max(lenV * relTol, absTol) : tolU;
   const tolT = Math.min(tolU, tolV);
   const tol = tolU;
   if (!(tolU > 0 && tolV > 0)) return out(uRes, vRes, false, 'the declared grid already meets the surface exactly');
@@ -822,4 +872,296 @@ export function tessellationGridResolution(srf, uRes, vRes, opts = {}) {
       ? `solved for a chord deviation of ${relTol} of each direction's own arc length`
       : 'solved for equal chord deviation at the declared grid\'s own worst',
     devU, devV, devT, lenU, lenV, tol, probeU: su, probeV: sv };
+}
+
+/* The grid a trimmed face is cut into, placed by measured sag rather than
+   spaced evenly. `tessellationGridResolution` answers with two counts, so the
+   tightest curvature anywhere on a face sets the spacing everywhere on it: a
+   panel with one rolled edge of 1.3 mm radius is gridded at that roll's pitch
+   across its whole gentle middle. This answers with the breaks themselves —
+   ascending parameter values from the domain's start to its end — and each
+   interval is only as short as the surface over it needs.
+
+   Every distinct knot is a break, so a kink at a knot is always a grid
+   line. Each pass measures every cell on the current breaks:
+
+     along u   the sag of the u-isocurve over each interval, at a quarter, a
+               half and three quarters, on both of the cell's v breaks, and at
+               the half on its middle v line;
+     along v   the same, one direction over;
+     across    the distance, along the cell's normal, of the surface at the
+               cell's centre from the midpoint of the diagonal the mesh draws
+               there — the twist a per-direction sag cannot see.
+
+   A ratio is a cell's sag over its direction's tolerance. A knot span that
+   holds a ratio above one takes more intervals — at least the sum of the
+   square roots of its intervals' ratios, since sag goes as the square of the
+   spacing — and every span is re-placed so its intervals share the measured
+   need evenly. Passes repeat until no ratio is above one. Only cells meeting
+   `region` (the trim loop's box) are measured: a cell the trim removes draws
+   nothing, so its curvature places nothing.
+
+   The tolerance is the pair `tessellationGridResolution` takes, per
+   direction: `relTolerance` of that direction's arc length across the region,
+   never below `absTolerance` (model units). The centre test takes the larger
+   of the two: the drawn diagonal already carries both directions' sag, so only
+   what exceeds the looser one is twist, and it is charged to both directions.
+
+   A face whose need outgrows the declared count is placed again at that count
+   with the same distribution, so it never has more intervals than declared in
+   either direction. `null` means "not engaged" and the caller keeps the even
+   grid: the surface is planar over the region (the declared grid carries
+   intent this function does not have — see tessellationGridResolution), the
+   knot spans alone outnumber the declared count, a sample was not finite, or
+   the need passed eight times the declared count. */
+export function tessellationGridBreaks(srf, uRes, vRes, opts = {}) {
+  const p = srf.degU, q = srf.degV, U = srf.knotsU, V = srf.knotsV, net = srf.ctrlNet;
+  if (!Array.isArray(net) || !net.length || !Array.isArray(net[0]) || !net[0].length) return null;
+  let capU = Math.round(uRes), capV = Math.round(vRes);
+  if (!(capU >= 1) || !(capV >= 1)) return null;
+  const uMin = U[0], uMax = U[U.length - 1], vMin = V[0], vMax = V[V.length - 1];
+  if (!(uMax > uMin) || !(vMax > vMin)) return null;
+  const n = net.length - 1, m = net[0].length - 1;
+  const Pw = net.map((row) => row.map(([x, y, z, w]) => [x * w, y * w, z * w, w]));
+  const Nu = new Float64Array(p + 1), Nv = new Float64Array(q + 1);
+  let bad = false;
+  // Samples persist across refinement passes: a break, once placed, stays.
+  const memo = new Map();
+  const ev = (u, v) => {
+    let col = memo.get(u);
+    if (!col) { col = new Map(); memo.set(u, col); }
+    const hit = col.get(v);
+    if (hit) return hit;
+    const iu = findSpan(n, p, u, U), iv = findSpan(m, q, v, V);
+    basisFunsInto(iu, u, p, U, Nu); basisFunsInto(iv, v, q, V, Nv);
+    let x = 0, y = 0, z = 0, w = 0;
+    for (let k = 0; k <= p; k++) {
+      const r = Pw[iu - p + k], a = Nu[k];
+      for (let l = 0; l <= q; l++) {
+        const c = r[iv - q + l], b = a * Nv[l];
+        x += b * c[0]; y += b * c[1]; z += b * c[2]; w += b * c[3];
+      }
+    }
+    const P = [x / w, y / w, z / w];
+    if (!Number.isFinite(P[0]) || !Number.isFinite(P[1]) || !Number.isFinite(P[2])) bad = true;
+    col.set(v, P);
+    return P;
+  };
+  const R = opts.region;
+  const clampU = (t) => Math.max(uMin, Math.min(uMax, t)), clampV = (t) => Math.max(vMin, Math.min(vMax, t));
+  const ru0 = R ? clampU(R.uMin) : uMin, ru1 = R ? clampU(R.uMax) : uMax;
+  const rv0 = R ? clampV(R.vMin) : vMin, rv1 = R ? clampV(R.vMax) : vMax;
+  if (!(ru1 > ru0) || !(rv1 > rv0)) return null;
+  /* The grid is laid over the region only. Outside it, between the region and
+     the domain's edge, one interval each side: those cells hold no trim loop and
+     draw nothing, so breaks there are waste. The region is padded by a
+     thousandth of the domain so no grid line runs through the loop's extreme
+     point. The declared count is a count over the whole domain, so the
+     ceiling inside the region is its share of it — never more cells inside the
+     trim than an even grid at the declared count put there. */
+  const inside = (K, lo, hi, a, b) => {
+    const pad = (hi - lo) * 1e-3;
+    const a0 = a - pad > lo + pad ? a - pad : lo, b0 = b + pad < hi - pad ? b + pad : hi;
+    const out = [lo];
+    if (a0 > lo) out.push(a0);
+    for (const k of K) if (k > out[out.length - 1] && k < b0) out.push(k);
+    if (b0 < hi) out.push(b0);
+    out.push(hi);
+    return { out, outside: (a0 > lo ? 1 : 0) + (b0 < hi ? 1 : 0), share: (b0 - a0) / (hi - lo) };
+  };
+  const gu = inside(U, uMin, uMax, ru0, ru1), gv = inside(V, vMin, vMax, rv0, rv1);
+  let ub = gu.out, vb = gv.out;
+  capU = Math.max(ub.length - 1, Math.round(capU * gu.share) + gu.outside);
+  capV = Math.max(vb.length - 1, Math.round(capV * gv.share) + gv.outside);
+  if (ub.length - 1 > Math.round(uRes) || vb.length - 1 > Math.round(vRes)) return null;
+  const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  // Each direction's longest isocurve across the region, and the region's extent.
+  const PR = 16;
+  let lenU = 0, lenV = 0;
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  const G = [];
+  for (let i = 0; i <= PR; i++) {
+    const row = [];
+    for (let j = 0; j <= PR; j++) {
+      const P = ev(ru0 + (ru1 - ru0) * i / PR, rv0 + (rv1 - rv0) * j / PR);
+      for (let k = 0; k < 3; k++) { if (P[k] < lo[k]) lo[k] = P[k]; if (P[k] > hi[k]) hi[k] = P[k]; }
+      row.push(P);
+    }
+    G.push(row);
+  }
+  if (bad) return null;
+  for (let j = 0; j <= PR; j++) { let L = 0; for (let i = 0; i < PR; i++) L += dist(G[i + 1][j], G[i][j]); if (L > lenU) lenU = L; }
+  for (let i = 0; i <= PR; i++) { let L = 0; for (let j = 0; j < PR; j++) L += dist(G[i][j + 1], G[i][j]); if (L > lenV) lenV = L; }
+  const diag = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+  if (!(diag > 0)) return null;
+  const relTol = opts.relTolerance == null ? 0 : opts.relTolerance;
+  const absTol = opts.absTolerance == null ? 0 : opts.absTolerance;
+  const maxAspect = opts.maxCellAspect == null ? 3 : opts.maxCellAspect;
+  const tolU0 = Math.max(lenU * relTol, absTol), tolV0 = Math.max(lenV * relTol, absTol);
+  if (!(tolU0 > 0) || !(tolV0 > 0)) return null;
+  const flat = 1e-9 * diag;
+  // The perpendicular distance of s from the chord a->b.
+  const sag = (a, b, s) => {
+    const cx = b[0] - a[0], cy = b[1] - a[1], cz = b[2] - a[2];
+    const ex = s[0] - a[0], ey = s[1] - a[1], ez = s[2] - a[2];
+    const L2 = cx * cx + cy * cy + cz * cz;
+    if (!(L2 > 0)) return Math.hypot(ex, ey, ez);
+    const t = (ex * cx + ey * cy + ez * cz) / L2;
+    return Math.hypot(ex - t * cx, ey - t * cy, ez - t * cz);
+  };
+  // The sag of the isocurve between two lattice points, at its quarters.
+  const isoSag = (ua, va, ue, ve) => {
+    const a = ev(ua, va), b = ev(ue, ve);
+    return Math.max(sag(a, b, ev(ua + (ue - ua) / 4, va + (ve - va) / 4)),
+      sag(a, b, ev((ua + ue) / 2, (va + ve) / 2)),
+      sag(a, b, ev(ua + 3 * (ue - ua) / 4, va + 3 * (ve - va) / 4)));
+  };
+  // The intervals meeting [a, b].
+  const range = (B, a, b) => {
+    let i0 = 0; while (i0 < B.length - 2 && B[i0 + 1] <= a) i0++;
+    let i1 = B.length - 2; while (i1 > 0 && B[i1] >= b) i1--;
+    return [i0, Math.max(i0, i1)];
+  };
+  // Each interval split into the number of equal pieces `pieces(k)` asks for.
+  const split = (B, pieces) => {
+    let changed = false;
+    const out = [];
+    for (let k = 0; k < B.length - 1; k++) {
+      out.push(B[k]);
+      const c = pieces(k);
+      if (c > 1) {
+        changed = true;
+        for (let s = 1; s < c; s++) out.push(B[k] + (B[k + 1] - B[k]) * s / c);
+      }
+    }
+    out.push(B[B.length - 1]);
+    return { out, changed };
+  };
+  // The knot spans, as [first, last] break indices into the current breaks.
+  const spansOf = (B, K) => {
+    const out = [];
+    let k = 0;
+    for (let s = 0; s < K.length - 1; s++) {
+      const a = k;
+      while (k < B.length - 1 && B[k + 1] <= K[s + 1]) k++;
+      out.push([a, k - 1]);
+    }
+    return out;
+  };
+  /* Places `counts[s]` intervals in knot span s, equidistributing `weight`:
+     weight[i] is how many pieces interval i of B asks for, spread evenly
+     across it. Every knot stays a break. */
+  const place = (B, K, weight, counts) => {
+    const out = [B[0]];
+    spansOf(B, K).forEach(([a, b], s) => {
+      const n = counts[s];
+      let W = 0;
+      for (let i = a; i <= b; i++) W += weight[i];
+      let i = a, acc = 0;
+      for (let k = 1; k < n; k++) {
+        const target = W * k / n;
+        while (i < b && acc + weight[i] < target) { acc += weight[i]; i++; }
+        const f = weight[i] > 0 ? Math.min(1, Math.max(0, (target - acc) / weight[i])) : 0.5;
+        out.push(B[i] + (B[i + 1] - B[i]) * f);
+      }
+      out.push(K[s + 1]);
+    });
+    return out;
+  };
+  // The pieces an interval asks for: the square root of its sag ratio, floored.
+  const pieces = (r) => Math.sqrt(Math.max(r, 1e-4));
+  const ub0 = ub, vb0 = vb;
+  const ceilU = 8 * capU, ceilV = 8 * capV;
+  const tolT = Math.max(tolU0, tolV0);
+  /* Each pass measures every cell on the current breaks. A ratio is a cell's
+     sag over its direction's tolerance; a knot span holding a ratio above one
+     takes more intervals (at least the sum of the square roots of its
+     intervals' ratios, since sag goes as the square of the spacing), and every
+     span is re-placed so its intervals share the measured need evenly. */
+  let bu = ub0, bv = vb0, sawCurve = false, done = false, rU = null, rV = null;
+  const nU = new Array(ub0.length - 1).fill(1), nV = new Array(vb0.length - 1).fill(1);
+  for (let pass = 0; pass < 16 && !done; pass++) {
+    const [i0, i1] = range(bu, ru0, ru1), [j0, j1] = range(bv, rv0, rv1);
+    rU = new Float64Array(bu.length - 1); rV = new Float64Array(bv.length - 1);
+    for (let i = i0; i <= i1; i++) {
+      const ua = bu[i], ue = bu[i + 1], um = (ua + ue) / 2;
+      for (let j = j0; j <= j1; j++) {
+        const va = bv[j], ve = bv[j + 1], vm = (va + ve) / 2;
+        const c = ev(um, vm);
+        const dU = Math.max(isoSag(ua, va, ue, va), isoSag(ua, ve, ue, ve), sag(ev(ua, vm), ev(ue, vm), c));
+        const dV = Math.max(isoSag(ua, va, ua, ve), isoSag(ue, va, ue, ve), sag(ev(um, va), ev(um, ve), c));
+        // The mesh splits the cell along the diagonal (ua, ve) -> (ue, va).
+        const A = ev(ua, va), B = ev(ue, va), D = ev(ua, ve), E = ev(ue, ve);
+        const d1x = E[0] - A[0], d1y = E[1] - A[1], d1z = E[2] - A[2];
+        const d2x = D[0] - B[0], d2y = D[1] - B[1], d2z = D[2] - B[2];
+        const nx = d1y * d2z - d1z * d2y, ny = d1z * d2x - d1x * d2z, nz = d1x * d2y - d1y * d2x;
+        const nl = Math.hypot(nx, ny, nz);
+        const ox = c[0] - (D[0] + B[0]) / 2, oy = c[1] - (D[1] + B[1]) / 2, oz = c[2] - (D[2] + B[2]) / 2;
+        const dT = nl > 0 ? Math.abs((ox * nx + oy * ny + oz * nz) / nl) : Math.hypot(ox, oy, oz);
+        if (bad) return null;
+        if (dU > flat || dV > flat || dT > flat) sawCurve = true;
+        let qU = dU / tolU0, qV = dV / tolV0;
+        if (dT > tolT && qU <= 1 && qV <= 1) { qU = Math.max(qU, dT / tolT); qV = Math.max(qV, dT / tolT); }
+        if (qU > rU[i]) rU[i] = qU;
+        if (qV > rV[j]) rV[j] = qV;
+      }
+    }
+    if (!sawCurve) return null;
+    const grow = (B, K, r, n) => {
+      let grew = false;
+      spansOf(B, K).forEach(([a, b], s) => {
+        let want = 0, over = false;
+        for (let i = a; i <= b; i++) { want += pieces(r[i]); if (r[i] > 1) over = true; }
+        if (over) { n[s] = Math.max(n[s] + 1, Math.ceil(want - 1e-9)); grew = true; }
+      });
+      return grew;
+    };
+    const gu = grow(bu, ub0, rU, nU), gv = grow(bv, vb0, rV, nV);
+    if (!gu && !gv) { done = true; break; }
+    if (nU.reduce((x, y) => x + y, 0) > ceilU || nV.reduce((x, y) => x + y, 0) > ceilV) return null;
+    bu = place(bu, ub0, Array.from(rU, pieces), nU);
+    bv = place(bv, vb0, Array.from(rV, pieces), nV);
+  }
+  if (!done) return null;
+  /* A face that needs more intervals than declared keeps the distribution its
+     measurement found and is placed again at the declared count, each span's
+     share in proportion to what it needed: the sag stays equidistributed, where
+     an even grid at that count would put it all where the curvature is. */
+  const fit = (B, K, r, n, cap) => {
+    const total = n.reduce((x, y) => x + y, 0);
+    if (total <= cap) return B;
+    const m = n.map((c) => Math.max(1, Math.floor(c * cap / total)));
+    let left = cap - m.reduce((x, y) => x + y, 0);
+    const order = n.map((c, s) => [c * cap / total - m[s], s]).sort((x, y) => y[0] - x[0]);
+    for (let k = 0; left > 0 && k < order.length; k++, left--) m[order[k][1]]++;
+    for (let s = m.indexOf(Math.max(...m)); left < 0 && m[s] > 1; s = m.indexOf(Math.max(...m)), left++) m[s]--;
+    return place(B, K, Array.from(r, pieces), m);
+  };
+  const relaxed = nU.reduce((x, y) => x + y, 0) > capU || nV.reduce((x, y) => x + y, 0) > capV;
+  ub = fit(bu, ub0, rU, nU, capU); vb = fit(bv, vb0, rV, nV, capV);
+  /* The aspect guard, as in tessellationGridResolution: an interval far longer
+     than the other direction's mean interval across the region is split, up
+     to the declared count. A ruled cell that long is exact, but its slivers
+     are what a tracer finds. */
+  if (maxAspect > 0) {
+    const [i0, i1] = range(ub, ru0, ru1), [j0, j1] = range(vb, rv0, rv1);
+    const lu = [], lv = [];
+    for (let i = i0; i <= i1; i++) { let L = 0; for (let j = j0; j <= j1 + 1; j++) L = Math.max(L, dist(ev(ub[i], vb[j]), ev(ub[i + 1], vb[j]))); lu.push(L); }
+    for (let j = j0; j <= j1; j++) { let L = 0; for (let i = i0; i <= i1 + 1; i++) L = Math.max(L, dist(ev(ub[i], vb[j]), ev(ub[i], vb[j + 1]))); lv.push(L); }
+    const meanU = lu.reduce((x, y) => x + y, 0) / lu.length, meanV = lv.reduce((x, y) => x + y, 0) / lv.length;
+    const guard = (B, k0, lens, other, cap) => {
+      if (!(other > 0)) return B;
+      let room = cap - (B.length - 1);
+      return split(B, (k) => {
+        const L = k >= k0 && k < k0 + lens.length ? lens[k - k0] : 0;
+        const c = Math.min(1 + Math.max(0, room), Math.ceil(L / (maxAspect * other) - 1e-9));
+        if (c > 1) { room -= c - 1; return c; }
+        return 1;
+      }).out;
+    };
+    const ug = guard(ub, i0, lu, meanV, capU), vg = guard(vb, j0, lv, meanU, capV);
+    ub = ug; vb = vg;
+  }
+  if (bad) return null;
+  return { uBreaks: ub, vBreaks: vb, engaged: true, note: 'breaks placed by measured sag', tolU: tolU0, tolV: tolV0, lenU, lenV, relaxed };
 }

@@ -25,6 +25,7 @@ export * from './brepfit.mjs';
 export * from './breprecord.mjs';
 export * from './cage.mjs';
 export * from './classify.mjs';
+export * from './clipmesh.mjs';
 export * from './conform.mjs';
 export * from './coons.mjs';
 export * from './cornerblend.mjs';

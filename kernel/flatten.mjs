@@ -330,39 +330,161 @@ export function triangleLocalFrame(p1, p2, p3) {
 
 // Solver
 
-// Sparse linear least squares, matrix-free, via conjugate gradient on the
-// normal equations (CGLS/CGNR) with Jacobi (diagonal) preconditioning.
+// Sparse linear least squares: a direct Cholesky solve of the normal
+// equations, finished by conjugate gradient on the normal equations
+// (CGLS/CGNR) with Jacobi (diagonal) preconditioning.
 //
 // Why this method suits LSCM (this kernel has no dependencies, so the
 // solver is written here):
 //
 //  * The LSCM matrix is very sparse and structured: each triangle
-//    contributes exactly 2 rows with at most 6 nonzeros each. A matrix-free
-//    Krylov method touches only those nonzeros, so one iteration is O(nnz)
-//    with no fill-in at all. A direct sparse factorization (Cholesky/QR)
-//    would be faster per solve for a fixed mesh but needs ordering and
-//    fill-reducing machinery to beat that — a large amount of code for a
-//    solve that is not the bottleneck.
-//  * A^T A is symmetric positive definite here, which is what CG
-//    requires. It is positive definite because two vertices are pinned: the
-//    conformal energy's own nullspace is precisely the 4-parameter
-//    similarity group (translate 2, rotate 1, scale 1) of the whole layout,
-//    and pinning two vertices removes exactly those 4 degrees of freedom.
-//    So the pinning is not a convenience, it is what makes the solve
-//    well posed.
-//  * Numerical caveat: forming the normal
-//    equations squares the condition number, cond(A^T A) = cond(A)^2. Three
-//    things keep that acceptable here: (1) each triangle's rows are scaled
-//    by 1/sqrt(2*area), which makes every matrix entry O(1) regardless of
-//    triangle size, so a mesh with wildly varying triangle areas does not
-//    have its conditioning wrecked by the largest ones; (2) Jacobi
-//    preconditioning divides out the remaining per-column scale spread;
-//    (3) the achieved residual is measured and returned, and a
-//    failure to converge throws by name instead of returning a
-//    plausible-looking wrong answer.
+//    contributes exactly 2 rows with at most 6 nonzeros each, and the
+//    unknowns of a mesh cut to a disk order into a narrow band. Under a
+//    reverse Cuthill-McKee ordering the Cholesky factor of A^T A stays
+//    inside that band (its envelope), so the factorization costs about
+//    n * band^2 and needs no fill-reducing machinery beyond the ordering.
+//    CG alone needs a number of iterations that grows with the mesh's
+//    resolution: on a 140-degree torus patch at 160x160 it took 6501
+//    iterations, and the whole flatten 14 s in node against 4.3 s with the
+//    factorization, which also lands two orders of magnitude closer.
+//  * A^T A is symmetric positive definite here, which is what both the
+//    Cholesky factorization and CG require. It is positive definite because
+//    two vertices are pinned: the conformal energy's own nullspace is
+//    precisely the 4-parameter similarity group (translate 2, rotate 1,
+//    scale 1) of the whole layout, and pinning two vertices removes exactly
+//    those 4 degrees of freedom. So the pinning is not a convenience, it is
+//    what makes the solve well posed.
+//  * Numerical caveat: forming the normal equations squares the condition
+//    number, cond(A^T A) = cond(A)^2. Three things keep that acceptable
+//    here: (1) each triangle's rows are scaled by 1/sqrt(2*area), which
+//    makes every matrix entry O(1) regardless of triangle size; (2) the
+//    direct answer is only a start: its residual is measured exactly as
+//    CG measures its own, and CG continues from it until the tolerance is
+//    met; (3) the achieved residual is returned, and a failure to converge
+//    throws by name instead of returning a plausible-looking wrong answer.
+//  * A band too wide for memory (more than `maxEnvelope` stored entries,
+//    160 MB at the default) skips the factorization and CG starts from zero.
 //
 // `triplets` is a flat array of {row, col, val}. Solves min ||A x - b||.
 export function solveSparseLeastSquares(triplets, rhs, nCols, opts = {}) {
+  const start = opts.direct === false ? null : choleskyNormalSolve(triplets, rhs, nCols, opts.maxEnvelope ?? 2e7);
+  return conjugateGradientLeastSquares(triplets, rhs, nCols, opts, start);
+}
+
+// Envelope Cholesky of N = A^T A under a reverse Cuthill-McKee ordering,
+// then the two triangular solves. Returns x as a Float64Array, or null when
+// the envelope would exceed `maxEnvelope` entries or N is not numerically
+// positive definite (CG then starts from zero and still decides).
+function choleskyNormalSolve(triplets, rhs, nCols, maxEnvelope) {
+  const nRows = rhs.length, nnz = triplets.length;
+  if (nCols < 1) return null;
+  const rp = new Int32Array(nRows + 1);
+  for (let k = 0; k < nnz; k++) rp[triplets[k].row + 1]++;
+  for (let i = 0; i < nRows; i++) rp[i + 1] += rp[i];
+  const ri = new Int32Array(nnz), rv = new Float64Array(nnz), at = rp.slice(0, nRows);
+  for (let k = 0; k < nnz; k++) { const t = triplets[k], j = at[t.row]++; ri[j] = t.col; rv[j] = t.val; }
+  // A by column, to reach every row a column touches.
+  const cp = new Int32Array(nCols + 1);
+  for (let k = 0; k < nnz; k++) cp[ri[k] + 1]++;
+  for (let i = 0; i < nCols; i++) cp[i + 1] += cp[i];
+  const crow = new Int32Array(nnz), cat = cp.slice(0, nCols);
+  for (let r = 0; r < nRows; r++) for (let k = rp[r]; k < rp[r + 1]; k++) crow[cat[ri[k]]++] = r;
+  // The graph of N: column a meets column b when one row holds both.
+  const mark = new Int32Array(nCols).fill(-1);
+  const np = new Int32Array(nCols + 1);
+  const nbr = [];
+  for (let a = 0; a < nCols; a++) {
+    mark[a] = a;
+    for (let k = cp[a]; k < cp[a + 1]; k++) {
+      const r = crow[k];
+      for (let m = rp[r]; m < rp[r + 1]; m++) { const b = ri[m]; if (mark[b] !== a) { mark[b] = a; nbr.push(b); } }
+    }
+    np[a + 1] = nbr.length;
+  }
+  const ni = Int32Array.from(nbr);
+  const degree = (v) => np[v + 1] - np[v];
+  // Breadth-first levels from `s` over unvisited vertices; returns the visit order.
+  const seen = new Uint8Array(nCols), stamp = new Int32Array(nCols).fill(-1);
+  const farthest = (s, tag) => {
+    const q = [s]; stamp[s] = tag;
+    for (let h = 0; h < q.length; h++) for (let k = np[q[h]]; k < np[q[h] + 1]; k++) { const w = ni[k]; if (stamp[w] !== tag && !seen[w]) { stamp[w] = tag; q.push(w); } }
+    return q[q.length - 1];
+  };
+  const order = new Int32Array(nCols);
+  let filled = 0, tag = 0;
+  for (let s0 = 0; s0 < nCols; s0++) {
+    if (seen[s0]) continue;
+    // A pseudo-peripheral start (two sweeps) keeps the levels, and so the band, narrow.
+    const s = farthest(farthest(s0, tag++), tag++);
+    const from = filled;
+    order[filled++] = s; seen[s] = 1;
+    for (let h = from; h < filled; h++) {
+      const v = order[h], lo = filled;
+      for (let k = np[v]; k < np[v + 1]; k++) { const w = ni[k]; if (!seen[w]) { seen[w] = 1; order[filled++] = w; } }
+      // Cuthill-McKee visits each level's new vertices by increasing degree.
+      const added = Array.from(order.subarray(lo, filled)).sort((p, q) => degree(p) - degree(q));
+      order.set(added, lo);
+    }
+  }
+  order.reverse();
+  const pos = new Int32Array(nCols);
+  for (let i = 0; i < nCols; i++) pos[order[i]] = i;
+  // Row i of the lower triangle holds columns first[i]..i.
+  const first = new Int32Array(nCols);
+  let total = 0;
+  for (let i = 0; i < nCols; i++) {
+    const v = order[i];
+    let f = i;
+    for (let k = np[v]; k < np[v + 1]; k++) { const p = pos[ni[k]]; if (p < f) f = p; }
+    first[i] = f;
+    total += i - f + 1;
+    if (total > maxEnvelope) return null;
+  }
+  const off = new Float64Array(nCols); // start of row i minus first[i]
+  { let o = 0; for (let i = 0; i < nCols; i++) { off[i] = o - first[i]; o += i - first[i] + 1; } }
+  const env = new Float64Array(total);
+  const y = new Float64Array(nCols);
+  for (let r = 0; r < nRows; r++) {
+    for (let a = rp[r]; a < rp[r + 1]; a++) {
+      const pa = pos[ri[a]], va = rv[a];
+      y[pa] += va * rhs[r];
+      for (let c = rp[r]; c < rp[r + 1]; c++) { const pc = pos[ri[c]]; if (pc <= pa) env[off[pa] + pc] += va * rv[c]; }
+    }
+  }
+  for (let i = 0; i < nCols; i++) {
+    const fi = first[i], oi = off[i];
+    for (let j = fi; j < i; j++) {
+      const oj = off[j], lo = fi > first[j] ? fi : first[j];
+      let sum = env[oi + j];
+      for (let k = lo; k < j; k++) sum -= env[oi + k] * env[oj + k];
+      env[oi + j] = sum / env[oj + j];
+    }
+    let d = env[oi + i];
+    for (let k = fi; k < i; k++) d -= env[oi + k] * env[oi + k];
+    if (!(d > 0)) return null;
+    env[oi + i] = Math.sqrt(d);
+  }
+  for (let i = 0; i < nCols; i++) {
+    const oi = off[i];
+    let sum = y[i];
+    for (let k = first[i]; k < i; k++) sum -= env[oi + k] * y[k];
+    y[i] = sum / env[oi + i];
+  }
+  for (let i = nCols - 1; i >= 0; i--) {
+    const oi = off[i];
+    y[i] /= env[oi + i];
+    const yi = y[i];
+    for (let k = first[i]; k < i; k++) y[k] -= env[oi + k] * yi;
+  }
+  const x = new Float64Array(nCols);
+  for (let i = 0; i < nCols; i++) x[order[i]] = y[i];
+  for (let i = 0; i < nCols; i++) if (!Number.isFinite(x[i])) return null;
+  return x;
+}
+
+// CGLS from `start` (zero when null). The residual it reports and stops on is
+// relative to ||A^T b||, the same measure whatever it started from.
+function conjugateGradientLeastSquares(triplets, rhs, nCols, opts, start) {
   const nRows = rhs.length;
   const maxIter = opts.maxIterations != null ? opts.maxIterations : Math.min(200000, 40 * nCols + 1000);
   const relTol = opts.tolerance != null ? opts.tolerance : 1e-11;
@@ -417,6 +539,15 @@ export function solveSparseLeastSquares(triplets, rhs, nCols, opts = {}) {
     // A^T b is exactly zero: x = 0 is already the least-squares solution.
     return { x: Array.from(x), iterations: 0, residual: 0, converged: true };
   }
+  if (start) {
+    x.set(start);
+    applyA(x, q);
+    for (let i = 0; i < nRows; i++) r[i] = rhs[i] - q[i];
+    applyAT(r, s);
+    let sn = 0;
+    for (let i = 0; i < nCols; i++) sn += s[i] * s[i];
+    if (Math.sqrt(sn) / s0 <= relTol) return { x: Array.from(x), iterations: 0, residual: Math.sqrt(sn) / s0, converged: true, direct: true };
+  }
   for (let i = 0; i < nCols; i++) z[i] = s[i] / diag[i];
   for (let i = 0; i < nCols; i++) p[i] = z[i];
   let gamma = 0;
@@ -450,7 +581,7 @@ export function solveSparseLeastSquares(triplets, rhs, nCols, opts = {}) {
       throw new Error('solveSparseLeastSquares: the solve produced a non-finite value — the system is degenerate, refusing to return it');
     }
   }
-  return { x: Array.from(x), iterations: iter, residual: resid, converged: resid <= Math.max(relTol, 1e-6) };
+  return { x: Array.from(x), iterations: iter, residual: resid, converged: resid <= Math.max(relTol, 1e-6), direct: !!start };
 }
 
 // Metrics
@@ -1531,7 +1662,7 @@ export function flattenLSCM(mesh, opts = {}) {
     positions,
     faces,
     pins: { a: pinA, b: pinB, distance: pinDistance },
-    solver: { iterations: solved.iterations, residual: solved.residual, converged: solved.converged, unknowns: 2 * nFree, equations: 2 * faces.length },
+    solver: { iterations: solved.iterations, residual: solved.residual, converged: solved.converged, direct: solved.direct, unknowns: 2 * nFree, equations: 2 * faces.length },
     scaleApplied: fitScale,
     distortion,
     developable,
@@ -1906,4 +2037,75 @@ export function nurbsSurfaceArea(srf, cellsPerSpanU = 8, cellsPerSpanV = 8) {
     }
   }
   return area;
+}
+
+// Layout boundary
+
+// The boundary loops of a layout, in order, for cutting a flat piece out.
+// `faces` are [a, b, c] vertex triples wound consistently; `uv` the layout,
+// one [u, v] per vertex in the same units as the 3D positions it was
+// flattened from (mm in the app).
+//
+// A boundary edge is a directed face edge whose reverse no face carries, so
+// each loop runs with the piece on its left in the face winding. The next
+// edge after a -> b is found by turning around b through the faces of the
+// fan that a -> b bounds, never by "any boundary edge leaving b": at a pinch
+// vertex, where two parts of the boundary touch, two boundary edges leave b
+// and only the one in the same fan continues this loop.
+//
+// Returns [{ vertices, uv, area, length }] sorted by |area|, largest first:
+// `area` is the shoelace area in the layout (positive for a loop running
+// counter-clockwise in uv), `length` its perimeter in layout units. For one
+// connected piece whose triangles all keep their orientation, the first loop
+// is the outer boundary and every hole has the opposite sign. An edge carried
+// twice in the same direction (a non-manifold or inconsistently wound mesh)
+// is refused by name.
+export function layoutBoundaryLoops(faces, uv) {
+  if (!Array.isArray(faces) || !uv) throw new Error('layoutBoundaryLoops: needs faces and uv');
+  const n = uv.length;
+  const faceOf = new Map(); // directed edge a*n+b -> face index
+  for (let f = 0; f < faces.length; f++) {
+    const [a, b, c] = faces[f];
+    for (const [x, y] of [[a, b], [b, c], [c, a]]) {
+      const k = x * n + y;
+      if (faceOf.has(k)) throw new Error(`layoutBoundaryLoops: the edge ${x} -> ${y} is carried by two faces in the same direction`);
+      faceOf.set(k, f);
+    }
+  }
+  // The vertex after y in face f's winding.
+  const after = (f, y) => { const t = faces[f]; return t[(t.indexOf(y) + 1) % 3]; };
+  const nextBoundary = new Map();
+  for (const [k] of faceOf) {
+    const a = Math.floor(k / n), b = k - a * n;
+    if (faceOf.has(b * n + a)) continue;
+    let f = faceOf.get(k), w = after(f, b), guard = 0;
+    while (faceOf.has(w * n + b)) {
+      f = faceOf.get(w * n + b);
+      w = after(f, b);
+      if (++guard > faces.length) throw new Error('layoutBoundaryLoops: a vertex fan does not end at a boundary edge');
+    }
+    nextBoundary.set(k, b * n + w);
+  }
+  const seen = new Set();
+  const loops = [];
+  for (const k0 of nextBoundary.keys()) {
+    if (seen.has(k0)) continue;
+    const vertices = [];
+    let k = k0;
+    while (!seen.has(k)) {
+      seen.add(k);
+      vertices.push(Math.floor(k / n));
+      k = nextBoundary.get(k);
+    }
+    const poly = vertices.map((v) => [uv[v][0], uv[v][1]]);
+    let area = 0, length = 0;
+    for (let i = 0; i < poly.length; i++) {
+      const p = poly[i], q = poly[(i + 1) % poly.length];
+      area += p[0] * q[1] - q[0] * p[1];
+      length += Math.hypot(q[0] - p[0], q[1] - p[1]);
+    }
+    loops.push({ vertices, uv: poly, area: area / 2, length });
+  }
+  loops.sort((p, q) => Math.abs(q.area) - Math.abs(p.area));
+  return loops;
 }

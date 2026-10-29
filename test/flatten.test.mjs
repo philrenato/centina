@@ -354,6 +354,24 @@ test('solveSparseLeastSquares solves a small overdetermined system to its known 
   assert.ok(Math.abs(r.x[1] - 7 / 3) < 1e-9, `x1 ${r.x[1]}`);
 });
 
+test('the direct factorization and CG alone land on the same layout of a doubly curved patch', () => {
+  const srf = spherePatch(10, 80, 140);
+  const direct = flattenNurbsSurface(srf, { uRes: 24, vRes: 24 });
+  const cg = flattenNurbsSurface(srf, { uRes: 24, vRes: 24, direct: false });
+  assert.ok(direct.solver.converged && cg.solver.converged);
+  assert.strictEqual(direct.solver.iterations, 0, 'the factorization alone meets the tolerance');
+  assert.ok(cg.solver.iterations > 0);
+  let worst = 0;
+  for (let i = 0; i < direct.uv.length; i++) worst = Math.max(worst, Math.hypot(direct.uv[i][0] - cg.uv[i][0], direct.uv[i][1] - cg.uv[i][1]));
+  assert.ok(worst < 1e-6, `largest uv difference ${worst}`);
+});
+
+test('a band too wide for the envelope budget falls back to CG and still converges', () => {
+  const r = flattenNurbsSurface(spherePatch(10, 80, 140), { uRes: 16, vRes: 16, maxEnvelope: 10 });
+  assert.ok(r.solver.converged);
+  assert.ok(r.solver.iterations > 0 && r.solver.direct === false);
+});
+
 test('isDevelopable separates a cylinder from a sphere patch before any solve is paid for', () => {
   const cyl = weldTriangulation(tessellateTrimmedSurface(cylinderPatch(), null, 8, 12));
   const sph = weldTriangulation(tessellateTrimmedSurface(spherePatch(10, 80, 140), null, 8, 12));

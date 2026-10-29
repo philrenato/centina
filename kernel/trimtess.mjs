@@ -12,7 +12,9 @@
 // fragments — `triangulatePolygon2D` normalizes every polygon it
 // triangulates to a consistent winding, so a split-off hole fragment (real
 // area, not a degenerate leftover) would have its area added back rather than
-// staying excluded; (3) a hole small enough to sit entirely inside one grid
+// staying excluded — only where the ear-clipper cannot cover the whole does
+// `triangulateClipWalk2D` take it apart, by winding, and it refuses a hole
+// fragment it would fill; (3) a hole small enough to sit entirely inside one grid
 // cell, whose own bridge routes through a different cell, needs its own local
 // keyhole merge (`emitCellRectMinusHoles`) — the global merged-polygon clip
 // cannot represent that case.
@@ -71,7 +73,7 @@
 // It is not attempted here.
 
 import { surfacePointAndPartials } from './surface.mjs';
-import { pointInUVPolygon, segmentsIntersect } from './trim.mjs';
+import { pointInUVPolygon, segmentsIntersect, uvLoopClassifier } from './trim.mjs';
 
 function cross2(ax, ay, bx, by) { return ax * by - ay * bx; }
 
@@ -157,30 +159,45 @@ function spliceHoleAt(poly, mergeAtI, hole, holeAtJ) {
   const out = poly.slice(0, mergeAtI + 1).concat(holeSeq, [poly[mergeAtI]], poly.slice(mergeAtI + 1));
   return out;
 }
-// Merges `outer` + every loop in `holes` into one simple polygon. Throws
-// a specific error if a hole has no valid non-crossing bridge available
+// Merges `outer` + every loop in `holes` into one simple polygon. A hole
+// whose every bridge to the merged polygon crosses a hole not yet merged (an
+// engraved letter behind its neighbors, seen from a four-corner outer) waits
+// until those are merged, and their vertices are candidates too. Throws a
+// specific error only when a whole pass over the waiting holes merges none
 // (never produces a wrong/self-crossing result).
 export function mergeLoopsKeyhole(outer, holes) {
   let merged = outer.slice();
   const remaining = holes.slice();
   const allHoles = holes; // fixed for the whole merge — every candidate's midpoint must stay outside all of them, not just the ones left to process
-  let guard = holes.length;
+  let waited = 0;
   while (remaining.length) {
-    if (guard-- < 0) throw new Error('mergeLoopsKeyhole: internal loop guard tripped'); // defensive only, never reachable by construction
     const hole = remaining.shift();
-    let best = null, bestDistSq = Infinity;
+    // The nearest valid pair, ties to the lower i then j: candidates in that
+    // order, and the first that validates. Validating only until then, rather
+    // than every pair nearer than the best so far, is what keeps a dense
+    // loop with holes from costing (merged x hole) full validations.
+    const cand = [];
     for (let i = 0; i < merged.length; i++) {
       for (let j = 0; j < hole.length; j++) {
         const p = merged[i], q = hole[j];
         const dx = p[0] - q[0], dy = p[1] - q[1];
         const distSq = dx * dx + dy * dy;
         if (distSq < 1e-18) continue; // degenerate coincident bridge, skip
-        if (distSq >= bestDistSq) continue;
-        if (!bridgeIsValid(p, q, [merged, hole, ...remaining], outer, allHoles)) continue;
-        best = { i, j }; bestDistSq = distSq;
+        cand.push([distSq, i, j]);
       }
     }
-    if (!best) throw new Error('mergeLoopsKeyhole: no valid non-crossing bridge found for a hole loop — the hole likely overlaps another loop');
+    cand.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+    let best = null;
+    for (const [, i, j] of cand) {
+      if (bridgeIsValid(merged[i], hole[j], [merged, hole, ...remaining], outer, allHoles)) { best = { i, j }; break; }
+    }
+    if (!best) {
+      if (waited >= remaining.length) throw new Error('mergeLoopsKeyhole: no valid non-crossing bridge found for a hole loop — the hole likely overlaps another loop');
+      remaining.push(hole);
+      waited++;
+      continue;
+    }
+    waited = 0;
     merged = spliceHoleAt(merged, best.i, hole, best.j);
   }
   return merged;
@@ -702,12 +719,13 @@ function makeVertex(srf, u, v) {
 function dropSpuriousTriangles(triangles, outerLoop, holes) {
   if (!outerLoop) return triangles;
   const out = [];
+  const inOuter = uvLoopClassifier(outerLoop), inHoles = holes.map((h) => uvLoopClassifier(h));
   for (const tri of triangles) {
     let spurious = false;
-    for (const h of holes) {
-      if (tri.every((v) => pointInUVPolygon(h, v.uv[0], v.uv[1]) === 'inside')) { spurious = true; break; }
+    for (const inHole of inHoles) {
+      if (tri.every((v) => inHole(v.uv[0], v.uv[1]) === 'inside')) { spurious = true; break; }
     }
-    if (!spurious && tri.every((v) => pointInUVPolygon(outerLoop, v.uv[0], v.uv[1]) === 'outside')) spurious = true;
+    if (!spurious && tri.every((v) => inOuter(v.uv[0], v.uv[1]) === 'outside')) spurious = true;
     if (!spurious) out.push(tri);
   }
   return out;
@@ -755,7 +773,7 @@ function repairTJunctions(triangles, srf, tol = 1e-9) {
   const work = triangles.slice();
   let guard = triangles.length * 64 + 1024;
   while (work.length) {
-    if (guard-- < 0) { out.push(...work); break; } // defensive only, never reachable by construction
+    if (guard-- < 0) { for (const t of work) out.push(t); break; } // defensive; a spread of a long list overflows the stack
     const tri = work.pop();
     let split = null;
     for (let e = 0; e < 3 && !split; e++) {
@@ -786,7 +804,8 @@ function repairTJunctions(triangles, srf, tol = 1e-9) {
 // of [u,v] pairs, implicitly closed, any winding) — pass `null`/`undefined`
 // for a plain untrimmed rectangle (every cell takes the fast fully-inside
 // path). uRes/vRes are segment counts, matching every other tessellation
-// function in this kernel/app. `holes` (optional, default
+// function in this kernel/app, or each an ascending array of breaks from the
+// domain's start to its end (tessellationGridBreaks) for an uneven grid. `holes` (optional, default
 // none) is an array of additional UV loops to cut out of `loop` — merged
 // via `mergeLoopsKeyhole` into a single effective boundary once, up front
 // (never per-cell), so every loop-shaped call below (bbox,
@@ -860,13 +879,20 @@ export function surfaceIsAffinePatch(srf) {
    fast path below is unreachable and every cell pays a full polygon clip.
    This marks the cells any loop segment passes through, conservatively: a
    segment marks its own cell-index bounding box. Over-marking costs a clip
-   on a few cells; under-marking would drop real boundary detail. */
-export function markBoundaryCells(loop, uMin, uMax, vMin, vMax, uRes, vRes, mark) {
+   on a few cells; under-marking would drop real boundary detail.
+   `uBreaks`/`vBreaks`, when given, are an uneven grid's breaks (uRes + 1 and
+   vRes + 1 ascending values), and a cell is found by bisection. */
+export function markBoundaryCells(loop, uMin, uMax, vMin, vMax, uRes, vRes, mark, uBreaks = null, vBreaks = null) {
   if (!loop || loop.length < 2) return;
   const du = (uMax - uMin) / uRes, dv = (vMax - vMin) / vRes;
   if (!(du > 0) || !(dv > 0)) return;
-  const cu = (u) => Math.max(0, Math.min(uRes - 1, Math.floor((u - uMin) / du)));
-  const cv = (v) => Math.max(0, Math.min(vRes - 1, Math.floor((v - vMin) / dv)));
+  const cellOf = (B, t) => {
+    let a = 0, b = B.length - 2;
+    while (a < b) { const h = (a + b + 1) >> 1; if (B[h] <= t) a = h; else b = h - 1; }
+    return a;
+  };
+  const cu = uBreaks ? (u) => cellOf(uBreaks, u) : (u) => Math.max(0, Math.min(uRes - 1, Math.floor((u - uMin) / du)));
+  const cv = vBreaks ? (v) => cellOf(vBreaks, v) : (v) => Math.max(0, Math.min(vRes - 1, Math.floor((v - vMin) / dv)));
   for (let i = 0; i < loop.length; i += 1) {
     const a = loop[i], b = loop[(i + 1) % loop.length];
     const i0 = Math.min(cu(a[0]), cu(b[0])), i1 = Math.max(cu(a[0]), cu(b[0]));
@@ -919,9 +945,142 @@ export function triangulationAreaShortfall(poly, tris) {
   return { want, got, err: Math.abs(got - want) };
 }
 
+/* The region a clip walks, as the simple loops that bound it. A cell holding
+ * the vertex a keyhole bridge leaves a hole from gets, from Sutherland-Hodgman,
+ * a walk that runs along the window out and back: the far side of the slit and
+ * the near side of the hole are joined by window edges traversed once in each
+ * direction, and the slit itself is traversed both ways. Its shoelace area is
+ * the region's, because every doubled edge cancels, but it is not weakly
+ * simple, so no ear order covers it; quartering the cell keeps the bridge
+ * vertex in one quarter with the same walk.
+ *
+ * The region is where the walk's winding number has the sign of its total
+ * turn, so its boundary is the walk with its doubled edges removed. Points
+ * within `tol` are one point; an edge is split at every point of the walk
+ * lying on it, so a partial overlap becomes whole edges; each edge cancels
+ * against one traversal of its reverse; the edges left are traced into loops,
+ * turning as far left as possible at a vertex several loops share, so loops
+ * that touch stay apart, and a traced loop that still meets itself is cut
+ * there into its lobes. A loop turning with the whole bounds region and is
+ * triangulated. A loop turning against it bounds ground of the opposite
+ * winding: outside every region loop it is excluded ground (a hole running a
+ * file tolerance past the outer boundary it touches) and is left out; inside
+ * one it is a hole the per-loop triangulation would fill, and the result is
+ * null, as it is for a loop the ear-clipper cannot cover.
+ *
+ * `tol` is in the polygon's own units. Returns `{ tris, excluded }`: index
+ * triples into `poly`, and the area of the loops left out, so the caller's
+ * coverage test is against the shoelace area plus that. */
+export function triangulateClipWalk2D(poly, tol = 1e-9) {
+  const whole = polygonSignedArea(poly);
+  if (!(Math.abs(whole) > 0)) return null;
+  const rep = [], idOf = poly.map((p, i) => {
+    for (let k = 0; k < rep.length; k++) {
+      const q = poly[rep[k]];
+      if (Math.abs(q[0] - p[0]) <= tol && Math.abs(q[1] - p[1]) <= tol) return k;
+    }
+    rep.push(i);
+    return rep.length - 1;
+  });
+  const at = (k) => poly[rep[k]];
+  const edges = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = idOf[i], b = idOf[(i + 1) % poly.length];
+    if (a === b) continue;
+    const pa = at(a), pb = at(b), ex = pb[0] - pa[0], ey = pb[1] - pa[1], len2 = ex * ex + ey * ey;
+    const on = [];
+    for (let k = 0; k < rep.length; k++) {
+      if (k === a || k === b) continue;
+      const q = at(k), t = ((q[0] - pa[0]) * ex + (q[1] - pa[1]) * ey) / len2;
+      if (t <= 0 || t >= 1) continue;
+      if (Math.hypot(pa[0] + t * ex - q[0], pa[1] + t * ey - q[1]) <= tol) on.push([t, k]);
+    }
+    on.sort((x, y) => x[0] - y[0]);
+    let from = a;
+    for (const [, k] of on) { edges.push([from, k]); from = k; }
+    edges.push([from, b]);
+  }
+  const live = new Map();
+  const key = (a, b) => a * rep.length + b;
+  for (const [a, b] of edges) {
+    const back = live.get(key(b, a));
+    if (back) { if (back === 1) live.delete(key(b, a)); else live.set(key(b, a), back - 1); continue; }
+    live.set(key(a, b), (live.get(key(a, b)) || 0) + 1);
+  }
+  const out = new Map();
+  for (const [k, n] of live) {
+    const a = Math.floor(k / rep.length), b = k % rep.length;
+    if (!out.has(a)) out.set(a, []);
+    for (let c = 0; c < n; c++) out.get(a).push(b);
+  }
+  const take = (a, b) => { const list = out.get(a); list.splice(list.indexOf(b), 1); };
+  // A traced loop that meets itself at a vertex (a figure-eight, where a lobe
+  // of each winding touches) falls apart there into its lobes.
+  const pinchedApart = (loop) => {
+    const pieces = [], open = [];
+    for (const v of loop) {
+      const k = open.indexOf(v);
+      if (k < 0) { open.push(v); continue; }
+      pieces.push(open.splice(k));
+      open.push(v);
+    }
+    pieces.push(open);
+    return pieces;
+  };
+  const region = [], against = [];
+  for (const [start, list] of out) {
+    while (list.length) {
+      const loop = [start];
+      let prev = start, cur = list[0];
+      take(start, cur);
+      while (cur !== start) {
+        loop.push(cur);
+        const next = out.get(cur);
+        if (!next || !next.length) return null;
+        const p = at(prev), c = at(cur), dx = c[0] - p[0], dy = c[1] - p[1];
+        let best = -1, bestTurn = -Infinity;
+        for (const n of next) {
+          const q = at(n), ox = q[0] - c[0], oy = q[1] - c[1];
+          const turn = Math.atan2(dx * oy - dy * ox, dx * ox + dy * oy);
+          if (turn > bestTurn) { bestTurn = turn; best = n; }
+        }
+        take(cur, best);
+        prev = cur; cur = best;
+        if (loop.length > edges.length) return null;
+      }
+      for (const piece of pinchedApart(loop)) {
+        if (piece.length < 3) continue;
+        const pts = piece.map(at);
+        const a = polygonSignedArea(pts);
+        if (Math.abs(a) <= Math.abs(whole) * 1e-12) continue;
+        const local = triangulatePolygon2D(pts);
+        const cover = triangulationAreaShortfall(pts, local);
+        if (cover.err > cover.want * 1e-9 + 1e-15) return null;
+        (Math.sign(a) === Math.sign(whole) ? region : against).push({ loop: piece, pts, local, area: Math.abs(a) });
+      }
+    }
+  }
+  let excluded = 0;
+  for (const { pts, local, area } of against) {
+    const [i, j, k] = local.reduce((best, t) => {
+      const ar = (q) => Math.abs((pts[q[1]][0] - pts[q[0]][0]) * (pts[q[2]][1] - pts[q[0]][1]) - (pts[q[2]][0] - pts[q[0]][0]) * (pts[q[1]][1] - pts[q[0]][1]));
+      return ar(t) > ar(best) ? t : best;
+    });
+    const cu = (pts[i][0] + pts[j][0] + pts[k][0]) / 3, cv = (pts[i][1] + pts[j][1] + pts[k][1]) / 3;
+    if (region.some((r) => pointInUVPolygon(r.pts, cu, cv, 0) === 'inside')) return null;
+    excluded += area;
+  }
+  const tris = [];
+  for (const { loop, local } of region) for (const [i, j, k] of local) tris.push([rep[loop[i]], rep[loop[j]], rep[loop[k]]]);
+  return { tris, excluded };
+}
+
 export function tessellateTrimmedSurface(srf, loop, uRes, vRes, holes = []) {
   const uMin = srf.knotsU[0], uMax = srf.knotsU[srf.knotsU.length - 1];
   const vMin = srf.knotsV[0], vMax = srf.knotsV[srf.knotsV.length - 1];
+  const uBreaks = Array.isArray(uRes) ? uRes : null, vBreaks = Array.isArray(vRes) ? vRes : null;
+  if (uBreaks) uRes = uBreaks.length - 1;
+  if (vBreaks) vRes = vBreaks.length - 1;
   // Trim holes — a cell's "should it be clipped at all" fast path is
   // classified against the original, unmerged loops, not the merged
   // (keyholed) polygon's overall bbox. A cell sitting entirely inside a hole
@@ -949,7 +1108,7 @@ export function tessellateTrimmedSurface(srf, loop, uRes, vRes, holes = []) {
     triangles.push([a, c, b], [b, c, d]);
   };
 
-  const emitClippedCell = (u0, u1, v0, v1) => {
+  const emitClippedCell = (u0, u1, v0, v1, depth = 0) => {
     // removeSpikes right after the clip, then dedupeConsecutive's own
     // logic once more (a spike's removal can leave its two former
     // neighbors newly adjacent and near-duplicate) — see removeSpikes'
@@ -966,13 +1125,46 @@ export function tessellateTrimmedSurface(srf, loop, uRes, vRes, holes = []) {
     // (hole-side) area would get its area added back rather than staying
     // excluded. The ear-clipper handles the self-touch correctly on its
     // own when given the whole clipped result in one call.
-    const tris = triangulatePolygon2D(clipped);
+    // Triangulated in the cell's own unit square: the ear-clipper's
+    // tolerances are absolute, and a cell many times wider than tall (a
+    // narrow surface domain) or far from the origin otherwise loses the
+    // ears of a polygon grazing its edge. The map is affine, so the
+    // triangles are the polygon's in (u, v) as well.
+    // A point the clip kept within its plane tolerance (1e-9 in parameter
+    // units) is on that plane, and is put on it here: in a cell 1e-3 wide that
+    // tolerance is 1e-6 of the unit square, and a pinch vertex left that far
+    // outside the window edge it touches reads as outside an ear the
+    // boundary-inclusive containment test would otherwise refuse. Only the
+    // triangulated copy moves; the emitted vertices are the clip's own, so
+    // neighboring cells still share them.
+    const du = u1 - u0, dv = v1 - v0;
+    const onWindow = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
+    const unit = clipped.map(([u, v]) => [onWindow((u - u0) / du), onWindow((v - v0) / dv)]);
+    let tris = triangulatePolygon2D(unit);
     // Safety net — surface any residual ear-clip gap rather than silently
     // dropping area. It speaks for area lost, never for a triangle count: see
     // triangulationAreaShortfall.
-    const cover = triangulationAreaShortfall(clipped, tris);
-    if (cover.err > cover.want * 1e-9 + 1e-15) {
-      console.error(`tessellateTrimmedSurface: ear-clip left a residual — it covered ${cover.got.toExponential(4)} of the ${cover.want.toExponential(4)} square parameter units this ${clipped.length}-vertex cell encloses, a real trim-hole edge case slipped through`);
+    let cover = triangulationAreaShortfall(unit, tris);
+    if (cover.err > cover.want * 1e-9 + 1e-12) {
+      const walked = triangulateClipWalk2D(unit);
+      if (walked) {
+        const c = triangulationAreaShortfall(unit, walked.tris);
+        const walkedCover = { want: c.want + walked.excluded, got: c.got, err: Math.abs(c.got - c.want - walked.excluded) };
+        if (walkedCover.err <= walkedCover.want * 1e-9 + 1e-12) { tris = walked.tris; cover = walkedCover; }
+      }
+    }
+    if (cover.err > cover.want * 1e-9 + 1e-12) {
+      // A clip that touches itself (the loop leaving and re-entering through
+      // one cell edge) can defeat the ear-clipper; its quarters are each
+      // simpler. repairTJunctions stitches the new vertices on the cell's
+      // edges into the neighbors.
+      if (depth < 4) {
+        const um = (u0 + u1) / 2, vm = (v0 + v1) / 2;
+        emitClippedCell(u0, um, v0, vm, depth + 1); emitClippedCell(um, u1, v0, vm, depth + 1);
+        emitClippedCell(u0, um, vm, v1, depth + 1); emitClippedCell(um, u1, vm, v1, depth + 1);
+        return;
+      }
+      console.error(`tessellateTrimmedSurface: ear-clip left a residual — it covered ${(cover.got * du * dv).toExponential(4)} of the ${(cover.want * du * dv).toExponential(4)} square parameter units this ${clipped.length}-vertex cell encloses, a real trim-hole edge case slipped through`);
     }
     for (const [i, j, k] of tris) {
       const [pu, pv] = clipped[i], [qu, qv] = clipped[j], [ru, rv] = clipped[k];
@@ -1080,15 +1272,15 @@ export function tessellateTrimmedSurface(srf, loop, uRes, vRes, holes = []) {
   }
   const nearEdge = outerLoop ? new Uint8Array(uRes * vRes) : null;
   if (outerLoop) {
-    markBoundaryCells(outerLoop, uMin, uMax, vMin, vMax, uRes, vRes, nearEdge);
-    for (const h of (holes || [])) markBoundaryCells(h, uMin, uMax, vMin, vMax, uRes, vRes, nearEdge);
+    markBoundaryCells(outerLoop, uMin, uMax, vMin, vMax, uRes, vRes, nearEdge, uBreaks, vBreaks);
+    for (const h of (holes || [])) markBoundaryCells(h, uMin, uMax, vMin, vMax, uRes, vRes, nearEdge, uBreaks, vBreaks);
   }
   for (let i = 0; i < uRes; i++) {
-    const u0 = uMin + (uMax - uMin) * (i / uRes);
-    const u1 = uMin + (uMax - uMin) * ((i + 1) / uRes);
+    const u0 = uBreaks ? uBreaks[i] : uMin + (uMax - uMin) * (i / uRes);
+    const u1 = uBreaks ? uBreaks[i + 1] : uMin + (uMax - uMin) * ((i + 1) / uRes);
     for (let j = 0; j < vRes; j++) {
-      const v0 = vMin + (vMax - vMin) * (j / vRes);
-      const v1 = vMin + (vMax - vMin) * ((j + 1) / vRes);
+      const v0 = vBreaks ? vBreaks[j] : vMin + (vMax - vMin) * (j / vRes);
+      const v1 = vBreaks ? vBreaks[j + 1] : vMin + (vMax - vMin) * ((j + 1) / vRes);
       if (!outerLoop) { emitQuad(u0, u1, v0, v1); continue; }
       const cellBox = { uMin: u0, uMax: u1, vMin: v0, vMax: v1 };
       // Trim holes — a hole small enough to sit entirely inside one cell, far

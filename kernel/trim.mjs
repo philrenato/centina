@@ -286,6 +286,47 @@ export function pointInUVPolygon(loop, u, v, tol = 1e-9) {
   }
   return inside ? 'inside' : 'outside';
 }
+// A classifier for one loop that answers exactly as pointInUVPolygon does,
+// for a loop asked about many points: its segments are binned by v, and a
+// point is tested only against the segments whose v-range (widened by tol)
+// covers it — the only ones that can be within tol of it or cross its ray.
+export function uvLoopClassifier(loop, tol = 1e-9) {
+  const n = loop.length;
+  if (n < 32) return (u, v) => pointInUVPolygon(loop, u, v, tol);
+  let lo = Infinity, hi = -Infinity;
+  for (const p of loop) { if (p[1] < lo) lo = p[1]; if (p[1] > hi) hi = p[1]; }
+  const bins = Math.ceil(Math.sqrt(n)), h = (hi - lo) / bins || 1;
+  const bin = (v) => Math.min(bins - 1, Math.max(0, Math.floor((v - lo) / h)));
+  const cells = Array.from({ length: bins }, () => []);
+  for (let k = 0; k < n; k++) {
+    const a = loop[k][1], b = loop[(k + 1) % n][1];
+    for (let c = bin(Math.min(a, b) - tol); c <= bin(Math.max(a, b) + tol); c++) cells[c].push(k);
+  }
+  return (u, v) => {
+    if (!(v >= lo - tol && v <= hi + tol)) return 'outside';
+    const list = cells[bin(v)];
+    for (const k of list) {
+      const [u0, v0] = loop[k], [u1, v1] = loop[(k + 1) % n];
+      const du = u1 - u0, dv = v1 - v0;
+      const segLenSq = du * du + dv * dv;
+      if (segLenSq < 1e-18) continue;
+      const t = ((u - u0) * du + (v - v0) * dv) / segLenSq;
+      if (t >= -1e-12 && t <= 1 + 1e-12) {
+        const px = u0 + du * t, py = v0 + dv * t;
+        if (Math.hypot(px - u, py - v) < tol) return 'boundary';
+      }
+    }
+    let inside = false;
+    for (const k of list) {
+      const [ui, vi] = loop[(k + 1) % n], [uj, vj] = loop[k];
+      if ((vi > v) !== (vj > v)) {
+        const uAtV = ui + (v - vi) * (uj - ui) / (vj - vi);
+        if (u < uAtV) inside = !inside;
+      }
+    }
+    return inside ? 'inside' : 'outside';
+  };
+}
 
 // Exported so trimtess.mjs's own keyhole-bridge merge (for
 // trim holes) can reuse this exact strict-crossing test rather than a

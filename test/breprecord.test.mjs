@@ -355,3 +355,17 @@ test('...and a real hole still refuses — the pole recovery is not a blanket ga
   assert.equal(rec.stats.singularTrims, 0,
     'a torus pair has NO poles, so nothing should have been recovered there');
 });
+
+test('a moved record keeps its singular trims, their side, and moves their pole', async () => {
+  const { transformBrepRecord } = await import('../kernel/breprecord.mjs');
+  const line = { degree: 1, knots: [0, 0, 1, 1], ctrlPts: [[0, 0, 0, 1], [1, 0, 0, 1]] };
+  const rec = { ok: true, surfaces: [{ degU: 1, degV: 1, knotsU: [0, 0, 1, 1], knotsV: [0, 0, 1, 1], ctrlNet: [[[0, 0, 0, 1], [0, 1, 0, 1]], [[1, 0, 0, 1], [1, 1, 0, 1]]] }],
+    edges: [{ curve: line, start: [0, 0, 0], end: [1, 0, 0], closed: false, deviation: null }],
+    faces: [{ surfaceIndex: 0, loops: [{ loopType: 'outer', trims: [{ edgeIndex: 0, reversed: false, curve: line }, { singular: true, iso: 3, point: [0, 1, 0], curve: line, deviation: 1e-9 }] }] }] };
+  const moved = transformBrepRecord(rec, ([x, y, z]) => [x + 10, y, z]);
+  const t = moved.faces[0].loops[0].trims[1];
+  assert.equal(t.singular, true);
+  assert.equal(t.iso, 3);
+  assert.deepEqual(t.point, [10, 1, 0]);
+  assert.equal(moved.faces[0].loops[0].trims[0].edgeIndex, 0);
+});

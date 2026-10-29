@@ -96,6 +96,53 @@ function walkClosed(startE, inc, used) {
   return { points, edges, endVertex: v0, closed: true };
 }
 
+// A sharp turn is a corner even where only two edges meet. An extrusion of a
+// profile with corners is ONE surface whose corners are knots, so its cap edge
+// has no third edge at the corner and the walk above runs straight through it;
+// no single smooth curve fits a run with a right angle in it (a capped extrude of
+// lines and a sketch curve: best fits 0.135-0.587mm against 0.001mm, every
+// chain refused, the solid exported as loose surfaces). A B-rep edge ends where
+// the boundary turns, so a run is cut wherever consecutive steps turn by more
+// than this. Sampled smooth curves turn by a few degrees per step.
+const CHAIN_CORNER_COS = Math.cos(30 * Math.PI / 180);
+function splitChainAtCorners(chain) {
+  const P = chain.points, E = chain.edges;
+  const sharp = (a, b, c) => {
+    const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+    const vx = c[0] - b[0], vy = c[1] - b[1], vz = c[2] - b[2];
+    const lu = Math.hypot(ux, uy, uz), lv = Math.hypot(vx, vy, vz);
+    if (!(lu > 0) || !(lv > 0)) return false;
+    return (ux * vx + uy * vy + uz * vz) / (lu * lv) < CHAIN_CORNER_COS;
+  };
+  if (!chain.closed) {
+    const cuts = [];
+    for (let i = 1; i < P.length - 1; i++) if (sharp(P[i - 1], P[i], P[i + 1])) cuts.push(i);
+    if (!cuts.length) return [chain];
+    const out = [];
+    let s = 0;
+    for (const c of [...cuts, P.length - 1]) { out.push({ ...chain, points: P.slice(s, c + 1), edges: E.slice(s, c), closed: false }); s = c; }
+    return out;
+  }
+  // A closed run as a ring of distinct points, edge k from Q[k] to Q[k+1]. A
+  // walkChain loop repeats its start at the end; a walkClosed one does not.
+  const Q = E.length === P.length ? P : P.slice(0, -1);
+  const n = Q.length;
+  if (n < 3 || E.length !== n) return [chain];
+  const corners = [];
+  for (let i = 0; i < n; i++) if (sharp(Q[(i - 1 + n) % n], Q[i], Q[(i + 1) % n])) corners.push(i);
+  if (!corners.length) return [chain];
+  const out = [];
+  for (let k = 0; k < corners.length; k++) {
+    const a = corners[k], b = corners[(k + 1) % corners.length];
+    const len = ((b - a + n - 1) % n) + 1;
+    const pts = [], eds = [];
+    for (let t = 0; t <= len; t++) pts.push(Q[(a + t) % n]);
+    for (let t = 0; t < len; t++) eds.push(E[(a + t) % n]);
+    out.push({ ...chain, points: pts, edges: eds, closed: false });
+  }
+  return out;
+}
+
 // opts: { tolerance } — the bound every fitted curve is held to, and the same
 // number the file's own model tolerance should supply.
 // Returns { ok, edges: [...], stats } where each entry is
@@ -127,7 +174,7 @@ export function fitSolidEdgeCurves(solid, opts = {}) {
   const out = [];
   let worst = 0, refused = 0, exact = 0;
   let relaxedFits = 0, worstRelaxed = 0;
-  for (const chain of chains) {
+  for (const chain of chains.flatMap(splitChainAtCorners)) {
     // A two-point chain is a straight segment between two corners —
     // already exact, and running it through a least-squares fit would be
     // slower and no better.

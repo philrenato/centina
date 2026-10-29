@@ -74,6 +74,58 @@ function isoSideFor(srf, fromUV, toUV) {
   return null;
 }
 
+// A pcurve's point at u, by de Boor in homogeneous (u, v, w).
+function pcurvePoint(crv, u) {
+  const { degree: p, knots: U, ctrlPts: P } = crv;
+  const n = P.length - 1;
+  let k = p;
+  while (k < n && U[k + 1] <= u) k++;
+  const d = [];
+  for (let j = 0; j <= p; j++) { const c = P[k - p + j]; const w = c.length > 3 ? c[3] : 1; d.push([c[0] * w, c[1] * w, w]); }
+  for (let r = 1; r <= p; r++) {
+    for (let j = p; j >= r; j--) {
+      const i = k - p + j;
+      const den = U[i + p - r + 1] - U[i];
+      const a = den > 0 ? (u - U[i]) / den : 0;
+      d[j] = [0, 1, 2].map((c) => (1 - a) * d[j - 1][c] + a * d[j][c]);
+    }
+  }
+  return [d[p][0] / d[p][2], d[p][1] / d[p][2]];
+}
+
+// Signed area of a loop in (u, v), from its trims sampled in order. Positive is
+// counter-clockwise, which is what ON requires of an outer loop.
+function loopSignedAreaUV(loop, samples = 16) {
+  const pts = [];
+  for (const t of loop.trims) {
+    const c = t.curve;
+    if (!c || !Array.isArray(c.knots)) continue;
+    const a = c.knots[c.degree], b = c.knots[c.knots.length - 1 - c.degree];
+    for (let i = 0; i < samples; i++) pts.push(pcurvePoint(c, a + (b - a) * (i / samples)));
+  }
+  let area = 0;
+  for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[(i + 1) % pts.length]; area += p[0] * q[1] - q[0] * p[1]; }
+  return area / 2;
+}
+
+// The same surface with u running the other way, and a face's loops carried
+// across: u -> (uMin + uMax) - u. The mirror turns the surface's normal over
+// and every loop's winding with it; each trim still runs the same way along
+// its edge, so no trim's `reversed` changes. A pole's iso side swaps W/E.
+function flipFaceInU(srf, loops) {
+  const a = srf.knotsU[0], b = srf.knotsU[srf.knotsU.length - 1];
+  const m = srf.knotsU.length - 1;
+  const knotsU = [];
+  for (let j = 0; j <= m; j++) knotsU.push(a + b - srf.knotsU[m - j]);
+  const flipped = { ...srf, knotsU, ctrlNet: srf.ctrlNet.slice().reverse().map((row) => row.map((cp) => cp.slice())) };
+  const mirror = (crv) => ({ ...crv, ctrlPts: crv.ctrlPts.map((cp) => { const q = cp.slice(); q[0] = a + b - cp[0]; return q; }) });
+  const outLoops = loops.map((loop) => ({
+    ...loop,
+    trims: loop.trims.map((t) => ({ ...t, curve: mirror(t.curve), ...(t.singular ? { iso: t.iso === 3 ? 5 : t.iso === 5 ? 3 : t.iso } : {}) })),
+  }));
+  return { srf: flipped, loops: outLoops };
+}
+
 function samePoint(a, b, tol) {
   return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) <= tol;
 }
@@ -173,7 +225,7 @@ export function solidToBrepRecord(solid, opts = {}) {
 
   const surfaces = [];
   const faces = [];
-  let droppedTrims = 0, trimCount = 0, refusedFaces = 0, singularTrims = 0;
+  let droppedTrims = 0, trimCount = 0, refusedFaces = 0, singularTrims = 0, flippedFaces = 0;
   let unclosedGaps = 0, worstUnclosed = 0;
   // The per-face reason is the only useful part of a total refusal. Every
   // face failing for the same reason reads as "this does not work"; the
@@ -244,6 +296,19 @@ export function solidToBrepRecord(solid, opts = {}) {
       if (closed.length) outLoops.push({ loopType: loop.loopType === 'inner' ? 'inner' : 'outer', trims: closed });
     }
     if (!outLoops.length) { surfaces.pop(); continue; }
+    // ON reads an outer loop as counter-clockwise in (u, v) and the face as
+    // facing along its surface's normal. The sew winds loops by the solid's
+    // outside, so a clockwise outer loop is a surface whose normal points in:
+    // flipped in u, both come right. Written as it was, Rhino holds such a face
+    // valid and can neither mesh it nor measure its area.
+    const outer = outLoops.find((l) => l.loopType === 'outer');
+    if (outer && loopSignedAreaUV(outer) < 0) {
+      const f = flipFaceInU(rec.srf, outLoops);
+      surfaces[surfaceIndex] = f.srf;
+      faces.push({ surfaceIndex, loops: f.loops });
+      flippedFaces++;
+      continue;
+    }
     faces.push({ surfaceIndex, loops: outLoops });
   }
 
@@ -356,6 +421,7 @@ export function solidToBrepRecord(solid, opts = {}) {
       refusedFaces,
       trims: trimCount,
       singularTrims,
+      flippedFaces,
       droppedTrims,
       worstEdgeDeviation: fitted.stats ? fitted.stats.worstDeviation ?? null : null,
       worstLoopJoin: loops.stats ? loops.stats.worstLoopJoin ?? null : null,
@@ -393,7 +459,10 @@ export function transformBrepRecord(record, applyToPoint) {
       surfaceIndex: f.surfaceIndex,
       loops: f.loops.map((l) => ({
         loopType: l.loopType,
-        trims: l.trims.map((t) => ({ edgeIndex: t.edgeIndex, reversed: t.reversed, curve: t.curve })),
+        // A singular trim keeps its side and its pole, moved with the solid.
+        trims: l.trims.map((t) => (t.singular
+          ? { singular: true, iso: t.iso, point: applyToPoint(t.point), curve: t.curve, deviation: t.deviation ?? null }
+          : { edgeIndex: t.edgeIndex, reversed: t.reversed, curve: t.curve })),
       })),
     })),
   };

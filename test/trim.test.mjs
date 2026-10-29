@@ -372,3 +372,31 @@ test('projectCurveToMesh: an empty triangle list refuses instead of crashing', (
   assert.equal(result.ok, false);
   assert.match(result.reason, /no real surface geometry/);
 });
+
+test('uvLoopClassifier answers exactly as pointInUVPolygon, boundary included', async () => {
+  const { uvLoopClassifier, pointInUVPolygon } = await import('../kernel/trim.mjs');
+  let seed = 7;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  for (let trial = 0; trial < 20; trial++) {
+    const n = 40 + Math.floor(rnd() * 400), loop = [];
+    for (let i = 0; i < n; i++) { const a = (i / n) * Math.PI * 2, r = 1 + 0.6 * Math.sin(a * (2 + trial % 5)) * rnd(); loop.push([r * Math.cos(a), r * Math.sin(a)]); }
+    const c = uvLoopClassifier(loop);
+    for (let k = 0; k < 400; k++) {
+      const u = rnd() * 4 - 2, v = rnd() * 4 - 2;
+      assert.equal(c(u, v), pointInUVPolygon(loop, u, v), `${trial}: ${u}, ${v}`);
+    }
+    for (let k = 0; k < n; k += 7) {
+      const [u0, v0] = loop[k], [u1, v1] = loop[(k + 1) % n];
+      const u = (u0 + u1) / 2, v = (v0 + v1) / 2;
+      assert.equal(c(u, v), pointInUVPolygon(loop, u, v));
+      assert.equal(c(u0, v0), pointInUVPolygon(loop, u0, v0));
+    }
+  }
+});
+
+test('uvLoopClassifier reads a non-finite point as outside, as pointInUVPolygon does', async () => {
+  const { uvLoopClassifier } = await import('../kernel/trim.mjs');
+  const loop = Array.from({ length: 40 }, (_, i) => [0.5 + 0.4 * Math.cos(i / 40 * 2 * Math.PI), 0.5 + 0.4 * Math.sin(i / 40 * 2 * Math.PI)]);
+  const c = uvLoopClassifier(loop);
+  for (const [u, v] of [[0.5, NaN], [NaN, NaN], [NaN, 0.5]]) assert.equal(c(u, v), pointInUVPolygon(loop, u, v));
+});

@@ -250,3 +250,16 @@ test('the solved grid actually meets the relative tolerance it was asked for', (
     }
   }
 });
+
+test('an absolute floor lets a small curved face take fewer cells than a large one', () => {
+  const cyl = (r, h) => extrude(makeCircle([0, 0, 0], [1, 0, 0], [0, 1, 0], r, 4), [0, 0, 1], h);
+  const small = cyl(1, 2), large = cyl(100, 200);
+  const rel = { relTolerance: 1e-3 };
+  const floor = { relTolerance: 1e-3, absTolerance: 0.01 };
+  const cells = (r) => r.uRes * r.vRes;
+  // Relative alone is scale-invariant: the two get one grid.
+  assert.equal(cells(tessellationGridResolution(small, 48, 48, rel)), cells(tessellationGridResolution(large, 48, 48, rel)));
+  // The floor coarsens only the small one.
+  assert.ok(cells(tessellationGridResolution(small, 48, 48, floor)) < cells(tessellationGridResolution(small, 48, 48, rel)));
+  assert.equal(cells(tessellationGridResolution(large, 48, 48, floor)), cells(tessellationGridResolution(large, 48, 48, rel)));
+});
