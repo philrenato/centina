@@ -39,6 +39,7 @@ export * from './curvesurface.mjs';
 export * from './extend.mjs';
 export * from './facesplit.mjs';
 export * from './fair.mjs';
+export * from './fairfit.mjs';
 export * from './falloff.mjs';
 export * from './fiber.mjs';
 export * from './field.mjs';
@@ -132,3 +133,7 @@ export * from './dynamicbond.mjs';
 // curve.mjs takes a curve, lattice.mjs takes (knots, degree, count).
 export { grevilleAbscissae } from './curve.mjs';
 export { grevilleAbscissae as latticeGrevilleAbscissae } from './lattice.mjs';
+
+// Architecture: walls, roofs, courses, openings, mitred runs, miter joins, terrain; elevation grids from files.
+export * from './house.mjs';
+export * from './geotiff.mjs';

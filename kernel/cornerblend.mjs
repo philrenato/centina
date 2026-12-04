@@ -85,16 +85,24 @@ const DIHEDRAL_RANGE_NOTE = 'an interior dihedral runs (0, pi) convex or (pi, 2*
  *  two such lines, one per edge, and where they cross is a corner of the region
  *  the corner patch has to fill. That crossing is the closed form this module
  *  is built on — it needs no solver and it is exact.
+ *
+ *  A radius that VARIES along the edge tilts the line: `slope` is dr/ds, the
+ *  change of radius per unit length walked along `edgeDir` away from
+ *  `edgePoint`, and the setback grows by slope/|tan(phi/2)| per unit along the
+ *  edge. Read as parallel, a ramped edge's line misses its true crossing with a
+ *  neighbour by that growth times the neighbour's own setback.
  */
-export function tangencyLineOnFace({ edgePoint, edgeDir, coNormal, radius, phi }) {
+export function tangencyLineOnFace({ edgePoint, edgeDir, coNormal, radius, phi, slope = 0 }) {
   const d = norm(edgeDir), c = norm(coNormal);
   if (!d || !c) return { ok: false, reason: 'an edge direction or co-normal has no direction' };
   if (!(radius > 0)) return { ok: false, reason: 'radius must be positive' };
   if (dihedralOutOfRange(phi)) {
     return { ok: false, reason: `the dihedral angle is out of range; got phi=${phi} — ${DIHEDRAL_RANGE_NOTE}` };
   }
+  if (!Number.isFinite(slope)) return { ok: false, reason: 'the radius slope along the edge is not a number' };
   const setback = setbackFor(radius, phi);
-  return { ok: true, point: add(edgePoint, mul(c, setback)), dir: d, setback, wedge: wedgeAngle(phi) };
+  const along = slope ? norm(add(d, mul(c, slope / Math.tan(wedgeAngle(phi) / 2)))) : d;
+  return { ok: true, point: add(edgePoint, mul(c, setback)), dir: along, setback, wedge: wedgeAngle(phi) };
 }
 
 /** The corner of the patch on a face shared by two filleted edges: where those
@@ -176,7 +184,7 @@ export function cornerPatchCorners(vertex, edges, opts = {}) {
     for (const side of ['a', 'b']) {
       const c = side === 'a' ? e.coNormalA : e.coNormalB;
       const face = side === 'a' ? e.faceA : e.faceB;
-      const L = tangencyLineOnFace({ edgePoint: vertex, edgeDir: e.dir, coNormal: c, radius: e.radius, phi: e.phi });
+      const L = tangencyLineOnFace({ edgePoint: vertex, edgeDir: e.dir, coNormal: c, radius: e.radius, phi: e.phi, slope: e.slope || 0 });
       if (!L.ok) return { ok: false, reason: `edge ${i}: ${L.reason}` };
       lines.push({ edge: i, face, ...L });
     }

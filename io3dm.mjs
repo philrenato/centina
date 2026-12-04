@@ -904,6 +904,8 @@ export function exportDocument(rhino, payload) {
   if (Number.isFinite(payload.tolerance)) {
     doc.settings().modelAbsoluteTolerance = payload.tolerance;
   }
+  // The document's note, as Rhino's document text (Document User Text) under "Note".
+  if (typeof payload.note === 'string' && payload.note.trim() && typeof doc.strings === 'function') doc.strings().set('Note', payload.note);
 
   const layerIdToIndex = new Map();
   const layerIdToGuid = new Map();
@@ -930,6 +932,8 @@ export function exportDocument(rhino, payload) {
   }
 
   const skipped = [];
+  // Joined solids written with their faces in the sew's pieces, the joined faces having been refused: [{ name, why }].
+  const split = [];
   /* Groups by name, made on first use. A Rhino group selects its members as
      one and Ungroup takes it apart; an object may sit in several. */
   const groupIndexByName = new Map();
@@ -995,7 +999,16 @@ export function exportDocument(rhino, payload) {
       // as `fallback` and a rejected join degrades to them: worse, named, and
       // still every face in the file. Without the fallback a validator refusal
       // would write nothing for the object.
-      const built = brepRecordToRhino(rhino, obj.record, payload.tolerance);
+      let built = brepRecordToRhino(rhino, obj.record, payload.tolerance);
+      // `recordSplit` is the same solid with each face in the pieces it was sewn as: still one joined
+      // solid when OpenNURBS refuses a face joined from its pieces, and named as written that way.
+      if (!(built && built.brep) && obj.recordSplit) {
+        const again = brepRecordToRhino(rhino, obj.recordSplit, payload.tolerance);
+        if (again && again.brep) {
+          split.push({ name: obj.name || null, why: built ? built.log.split('\n')[0] : 'could not be built' });
+          built = again;
+        }
+      }
       if (built && built.brep) {
         doc.objects().add(built.brep, attrs);
       } else {
@@ -1031,7 +1044,7 @@ export function exportDocument(rhino, payload) {
   }
 
   const bytes = doc.toByteArray();
-  return { bytes, skipped };
+  return { bytes, skipped, split };
 }
 
 // Document import
@@ -1047,9 +1060,38 @@ export function exportDocument(rhino, payload) {
 // "face N" suffix. worker.js turns these plain objects back into table
 // entries (a curve/surface imports as a plain baked leaf, no history, the
 // same as Bake).
+// Millimetres per unit for the unit systems a model is authored in. The app is millimetre-only, so a file in any of
+// these is converted on import; a file with no unit system (None, Unset, Custom) is read as millimetres, as before.
+const MM_PER_UNIT = {
+  angstroms: 1e-7, nanometers: 1e-6, microns: 1e-3, millimeters: 1, centimeters: 10, decimeters: 100, meters: 1000,
+  kilometers: 1e6, microinches: 25.4e-6, mils: 0.0254, inches: 25.4, feet: 304.8, yards: 914.4,
+};
+
 export function importDocument(rhino, bytes) {
   const doc = rhino.File3dm.fromByteArray(bytes);
-  const tolerance = doc.settings().modelAbsoluteTolerance;
+
+  /* The units the file claims. A file authored in inches carries raw numbers
+     25.4x off in a millimeter-only app, so every object is scaled into
+     millimetres as it is read (and the tolerance with it), and the caller is
+     told the unit and the factor so the conversion is said, never silent. */
+  const units = (() => {
+    const us = doc.settings().modelUnitSystem;
+    const table = rhino.UnitSystem;
+    if (us == null || !table) return null;
+    /* rhino3dm's enums are emscripten objects, not numbers — `UnitSystem` is a
+       function whose properties are singleton instances carrying a `.value`.
+       A `typeof v === 'number'` match therefore never fires. Identity works
+       because the binding hands back the same singleton; `.value` is the
+       fallback. */
+    for (const k of Object.keys(table)) {
+      if (k === 'values') continue;
+      const v = table[k];
+      if (v === us || (v && us && v.value != null && v.value === us.value)) return String(k).toLowerCase();
+    }
+    return null;
+  })();
+  const mmPerUnit = (units && MM_PER_UNIT[units]) || 1;
+  const tolerance = doc.settings().modelAbsoluteTolerance * mmPerUnit;
 
   const layerGuidToId = new Map();
   const layers = [];
@@ -1117,6 +1159,7 @@ export function importDocument(rhino, bytes) {
       try { asBrep = geo.toBrep(true); } catch { asBrep = null; }
       if (asBrep) geo = asBrep;
     }
+    if (geo && mmPerUnit !== 1 && typeof geo.scale === 'function') geo.scale(mmPerUnit);
     const name = attrs.name || null;
     if (geo.objectType === rhino.ObjectType.Point) {
       objects.push({ kind: 'point', layerId, name, color: objColor, point: pointFromRhino(geo.location) });
@@ -1203,25 +1246,5 @@ export function importDocument(rhino, bytes) {
     if (groups.length) for (let k = objectsBefore; k < objects.length; k++) objects[k].groups = groups;
   }
 
-  /* The units the file claims. A file authored in inches carries raw numbers
-     25.4x off in a millimeter-only app. The name is reported rather than
-     acted on: converting behind the caller's back would be the same class of
-     mistake in the other direction. */
-  const units = (() => {
-    const us = doc.settings().modelUnitSystem;
-    const table = rhino.UnitSystem;
-    if (us == null || !table) return null;
-    /* rhino3dm's enums are emscripten objects, not numbers — `UnitSystem` is a
-       function whose properties are singleton instances carrying a `.value`.
-       A `typeof v === 'number'` match therefore never fires. Identity works
-       because the binding hands back the same singleton; `.value` is the
-       fallback. */
-    for (const k of Object.keys(table)) {
-      if (k === 'values') continue;
-      const v = table[k];
-      if (v === us || (v && us && v.value != null && v.value === us.value)) return String(k).toLowerCase();
-    }
-    return null;
-  })();
-  return { tolerance, units, layers, objects, skipped };
+  return { tolerance, units, mmPerUnit, layers, objects, skipped };
 }

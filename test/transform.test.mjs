@@ -376,3 +376,15 @@ test('every type produces a finite result across a battery of points, no NaN/Inf
     }
   }
 });
+
+test('TAPER flat: only the flatDir component scales; the third direction is carried', () => {
+  const center = [0, 0, 0], axis = [1, 0, 0], flat = [0, 1, 0];
+  const p = [20, 4, 3];
+  const both = taperPoint(p, center, axis, 20, 0.5);
+  const one = taperPoint(p, center, axis, 20, 0.5, flat);
+  assert.ok(length(sub(both, [20, 2, 1.5])) < 1e-12);
+  assert.ok(length(sub(one, [20, 2, 3])) < 1e-12);
+  // a null flatDir is exactly the two-way taper
+  assert.deepEqual(taperPoint(p, center, axis, 20, 0.5, null), both);
+  assert.deepEqual(transformPoint('taper', { center, axisDir: axis, span: 20, flatDir: flat }, 0.5, p), one);
+});

@@ -100,20 +100,71 @@ export function solveLinearSystem(A, rhsCols) {
 // 9.2.5) requires every row of a lofted net to use one common knot vector per
 // direction, or the result is not a tensor-product surface.
 export function interpAtParams(points, degree, ubar, knots) {
-  const n = points.length - 1;
+  return interpAtParamsMany([points], degree, ubar, knots)[0];
+}
+
+// The same, for several point rows sharing one degree, parameter set and knot
+// vector (every section point of a sweep, every row of a loft): the
+// collocation matrix is built and factored once and each row only
+// back-substitutes. Each row of that matrix holds the p + 1 basis functions
+// non-zero at its parameter; under the Schoenberg-Whitney condition (which
+// averaged knots meet) the diagonal lies inside every row's band and the matrix
+// is totally positive, so Gaussian elimination without pivoting is stable (de
+// Boor, A Practical Guide to Splines, XIII) and stays inside the band:
+// O(n p^2) to factor, O(n p) per right-hand side, against O(n^3) per row for
+// the dense solve. A row whose band misses the diagonal, or a pivot under
+// 1e-10, takes the dense path instead, which keeps its singular-matrix error.
+export function interpAtParamsMany(pointRows, degree, ubar, knots) {
+  const n = ubar.length - 1;
   const p = Math.min(degree, n);
   const size = n + 1;
-  const A = Array.from({ length: size }, () => new Array(size).fill(0));
+  const first = new Array(size), vals = new Array(size);
+  let banded = true;
   for (let k = 0; k <= n; k++) {
     const span = findSpan(n, p, ubar[k], knots);
-    const N = basisFuns(span, ubar[k], p, knots);
-    for (let i = 0; i <= p; i++) A[k][span - p + i] = N[i];
+    first[k] = span - p;
+    vals[k] = basisFuns(span, ubar[k], p, knots);
+    if (k < first[k] || k > first[k] + p) banded = false;
   }
-  const Bx = points.map((pt) => pt[0]);
-  const By = points.map((pt) => pt[1]);
-  const Bz = points.map((pt) => pt[2]);
-  const [Px, Py, Pz] = solveLinearSystem(A, [Bx, By, Bz]);
-  return Px.map((x, i) => [x, Py[i], Pz[i], 1]);
+  const dense = () => {
+    const A = Array.from({ length: size }, () => new Array(size).fill(0));
+    for (let k = 0; k <= n; k++) for (let i = 0; i <= p; i++) A[k][first[k] + i] = vals[k][i];
+    return pointRows.map((points) => {
+      const [Px, Py, Pz] = solveLinearSystem(A, [points.map((pt) => pt[0]), points.map((pt) => pt[1]), points.map((pt) => pt[2])]);
+      return Px.map((x, i) => [x, Py[i], Pz[i], 1]);
+    });
+  };
+  if (!banded) return dense();
+  // Band storage: row k holds columns k - p .. k + p at k - p + w, w = 0 .. 2p.
+  const W = 2 * p + 1;
+  const B = new Float64Array(size * W);
+  for (let k = 0; k <= n; k++) for (let i = 0; i <= p; i++) B[k * W + (first[k] + i - k + p)] = vals[k][i];
+  const at = (r, c) => r * W + (c - r + p);
+  for (let i = 0; i <= n; i++) {
+    const piv = B[at(i, i)];
+    if (!(Math.abs(piv) >= 1e-10)) return dense();
+    const last = Math.min(n, i + p);
+    for (let r = i + 1; r <= last; r++) {
+      const f = B[at(r, i)] / piv;
+      if (f === 0) continue;
+      B[at(r, i)] = f; // L below the diagonal, U on and above it
+      for (let c = i + 1; c <= last; c++) B[at(r, c)] -= f * B[at(i, c)];
+    }
+  }
+  return pointRows.map((points) => {
+    const out = Array.from({ length: size }, () => [0, 0, 0, 1]);
+    for (let d = 0; d < 3; d++) {
+      const x = new Float64Array(size);
+      for (let k = 0; k <= n; k++) x[k] = points[k][d];
+      for (let r = 1; r <= n; r++) for (let c = Math.max(0, r - p); c < r; c++) x[r] -= B[at(r, c)] * x[c];
+      for (let r = n; r >= 0; r--) {
+        for (let c = r + 1; c <= Math.min(n, r + p); c++) x[r] -= B[at(r, c)] * x[c];
+        x[r] /= B[at(r, r)];
+      }
+      for (let k = 0; k <= n; k++) out[k][d] = x[k];
+    }
+    return out;
+  });
 }
 
 // A9.1 itself. `requestedDegree` is clamped down to n (point count - 1)

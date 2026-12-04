@@ -959,6 +959,8 @@ function blendSrfGuidedCap(access, arc, order, bulge, k, nrm, flips = [], square
 export const JUNCTION_REACH = 0.25;
 
 // A closed edge: the rim of a tube.
+// Runs a generator of steps to its end, for a caller that does not yield.
+function blendSrfDrainSteps(it) { let r = it.next(); while (!r.done) r = it.next(); return r.value; }
 function blendSrfEdgeClosed(ea) {
   const a = ea.point(0), b = ea.point(1), m = ea.point(0.5);
   return bsLen(bsSub(a, b)) <= 1e-6 * Math.max(bsLen(bsSub(a, m)), 1e-9);
@@ -986,7 +988,9 @@ function blendSrfSubSurface(srf, dir, a, b) {
 // one cap and the lower halves another, and both meet the plane square, so
 // they share their free edges and join smoothly round the waist. A tube whose
 // axis leaves the others' plane has no such waist and is refused.
-function blendSurfaceTubeJunction(parts, access, opts) {
+function blendSurfaceTubeJunction(parts, access, opts) { return blendSrfDrainSteps(blendSurfaceTubeJunctionSteps(parts, access, opts)); }
+// The same, as steps: it yields between the upper cap and the lower.
+function* blendSurfaceTubeJunctionSteps(parts, access, opts) {
   const N = parts.length;
   const S = 256;
   const rims = access.map((ea) => Array.from({ length: S }, (_, i) => ea.point(i / S)));
@@ -1046,9 +1050,10 @@ function blendSurfaceTubeJunction(parts, access, opts) {
     halves.down.push({ srf: up ? outer : inner, edge });
   }
   const capOpts = { ...opts, square: false, waist: {} };
-  const top = blendSurfaceJunction(halves.up, capOpts);
+  const top = yield* blendSurfaceJunctionSteps(halves.up, capOpts);
   if (!top.ok) return top;
-  const bottom = blendSurfaceJunction(halves.down, { ...capOpts, waist: { rails: top.rails } });
+  yield;
+  const bottom = yield* blendSurfaceJunctionSteps(halves.down, { ...capOpts, waist: { rails: top.rails } });
   if (!bottom.ok) return bottom;
   return {
     ok: true, arms: [], order: top.order, reversed: top.reversed, ports: [], rails: [...top.rails, ...bottom.rails],
@@ -1068,7 +1073,9 @@ function blendSurfaceTubeJunction(parts, access, opts) {
  *   onePatch (cap only: one trimmed, fitted surface over the gap in place of the exact web; centreTrims carries its trim)
  * @returns {ok, arms: [srf] (ribbons only), centre: [srf] in ring order, spine, order, reversed, ports, rails (the free edges of a cap), faceUp, squareFound, square} or {ok:false, reason}
  */
-export function blendSurfaceJunction(parts, opts = {}) {
+export function blendSurfaceJunction(parts, opts = {}) { return blendSrfDrainSteps(blendSurfaceJunctionSteps(parts, opts)); }
+// The same, as steps: a tube junction and a fitted One surface yield between their stages.
+function* blendSurfaceJunctionSteps(parts, opts = {}) {
   const continuity = opts.continuity ?? 2;
   if (continuity !== 1 && continuity !== 2 && continuity !== 3) return { ok: false, reason: 'a surface blend is G1, G2 or G3' };
   if (!Array.isArray(parts) || parts.length < 3) return { ok: false, reason: 'a junction needs three or more edges — two is a blend' };
@@ -1082,7 +1089,7 @@ export function blendSurfaceJunction(parts, opts = {}) {
   const flips = Array.isArray(opts.flips) ? opts.flips.map(Boolean) : [];
 
   const access = parts.map((X) => blendSrfEdgeAccess(X.srf, X.edge));
-  if (access.every(blendSrfEdgeClosed)) return blendSurfaceTubeJunction(parts, access, opts);
+  if (access.every(blendSrfEdgeClosed)) return yield* blendSurfaceTubeJunctionSteps(parts, access, opts);
   const arc = access.map((ea) => blendSrfArcParam(ea.point));
   const mids = access.map((ea, k) => ea.point(arc[k](0.5)));
   const centre = bsScale(mids.reduce((acc, p) => bsAdd(acc, p), [0, 0, 0]), 1 / N);
@@ -1182,7 +1189,7 @@ export function blendSurfaceJunction(parts, opts = {}) {
     // the web of quads — fitted rather than exact.
     // Fitted from the exact web (the n-sided fill sags toward the plane its
     // corners share: a half-tube cross 8 mm off the web on 10 mm tubes).
-    const pr = patchFromSurfaceEdges(parts, { maxCount: opts.patchCount, bulge, web: true, seatRails: true, edgeTolerance: opts.edgeTolerance, webOpts: { square: opts.square, waist: opts.waist || null, continuities: opts.continuities, flips: opts.flips } });
+    const pr = yield* patchFromSurfaceEdgesSteps(parts, { maxCount: opts.patchCount, bulge, web: true, seatRails: true, edgeTolerance: opts.edgeTolerance, webOpts: { square: opts.square, waist: opts.waist || null, continuities: opts.continuities, flips: opts.flips } });
     if (!pr.ok) return pr;
     centreFaces.push(pr.srf); centreTrims.push(pr.trimLoop); rails.push(...pr.rails);
     spine = [centre, centre];
@@ -1250,7 +1257,9 @@ export const PATCH_EDGE_TANGENT_SCALE = 0.8;
 export const PATCH_SEAT_WEIGHT = 30;
 export const PATCH_SEAT_ROUNDS = 3;
 export const PATCH_SEAT_COUNT = 64;
-export function patchFromSurfaceEdges(parts, opts = {}) {
+export function patchFromSurfaceEdges(parts, opts = {}) { return blendSrfDrainSteps(patchFromSurfaceEdgesSteps(parts, opts)); }
+// The same, as steps: it yields after the web, the first fit and each seating round.
+function* patchFromSurfaceEdgesSteps(parts, opts = {}) {
   if (!Array.isArray(parts) || parts.length < 2) return { ok: false, reason: 'Patch on surfaces needs two or more surface edges' };
   const N = parts.length, bulge = opts.bulge ?? 1;
   if (!(bulge > 0)) return { ok: false, reason: 'bulge must be positive' };
@@ -1361,7 +1370,8 @@ export function patchFromSurfaceEdges(parts, opts = {}) {
     // edges. opts.webOpts reaches the cap (a tube junction's waist).
     let faces = null, webRails = null;
     if (N >= 3) {
-      const j = blendSurfaceJunction(parts, { continuity: 2, bulge, ...(opts.webOpts || {}) });
+      const j = yield* blendSurfaceJunctionSteps(parts, { continuity: 2, bulge, ...(opts.webOpts || {}) });
+      yield;
       if (j.ok && j.faceUp && !j.tube) { faces = j.centre; webRails = j.rails; }
     } else {
       const j = blendSurfaceBetweenEdges(parts[0], parts[1], { continuity: 2, bulgeA: bulge, bulgeB: bulge, adaptive: true, tolerance: 1e-3, maxStations: 97 });
@@ -1424,6 +1434,7 @@ export function patchFromSurfaceEdges(parts, opts = {}) {
   const span = bsLen(bsSub(hi, lo));
   const fit = fitPatchToTolerance(targets, { tolerance: opts.tolerance ?? 1e-3 * span, maxCount: opts.maxCount ?? 48, stiffness: opts.stiffness ?? 0.01, degree: 3, uCount: opts.uCount ?? Math.min(32, opts.maxCount ?? 48), params });
   if (!fit.ok) return fit;
+  yield;
   // The trim on its edges. The fit meets the loop only as closely as its net
   // allows, and a polygon trim through samples of a curved side cuts across
   // its chords; either leaves the trimmed boundary hundredths of a millimetre
@@ -1486,6 +1497,7 @@ export function patchFromSurfaceEdges(parts, opts = {}) {
   for (let k = 0; k < 10 && sweep(fit.srf, true, true).halved; k++);
   let seated = fit.srf, trimGap = null;
   for (let round = 0; round < PATCH_SEAT_ROUNDS; round++) {
+    if (round) yield;
     const want = round ? Math.round(PATCH_SEAT_COUNT * 1.5) : PATCH_SEAT_COUNT;
     let count = Math.max(fit.uCount, want);
     // At least two trim vertices to a knot span along a seated side: sparser,
@@ -1520,7 +1532,7 @@ export function patchFromSurfaceEdges(parts, opts = {}) {
   // follow: a millimetre off on four half tubes) gives way to the web fitted
   // over the same edges, when the web seats closer.
   if (fill && fill.ok && !opts.web && !(trimGap <= edgeTol)) {
-    const viaWeb = patchFromSurfaceEdges(parts, { ...opts, web: true });
+    const viaWeb = yield* patchFromSurfaceEdgesSteps(parts, { ...opts, web: true });
     if (viaWeb.ok && viaWeb.trimGap != null && (trimGap == null || viaWeb.trimGap < trimGap)) return viaWeb;
   }
   const trimLoop = trimSides.flatMap((sd, i) => ts[i].map((t) => sd.uv(t)));

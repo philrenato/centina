@@ -17,7 +17,7 @@
 import { findSpan, dersBasisFuns } from './basis.mjs';
 
 // The convention is the kernel's, not the textbook's. `ctrlNet` stores plain
-// Euclidean positions with the weight alongside — `toHomogeneousNet` in
+// Euclidean positions with the weight alongside — `homogeneousAt` in
 // surface.mjs is what multiplies through. Treating the positions as
 // pre-multiplied gives smooth, plausible curvature that is wrong on every
 // rational surface.

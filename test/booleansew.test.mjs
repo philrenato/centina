@@ -147,7 +147,8 @@ test('a fragment whose outer loop collapses in 3D uses its hole as the boundary'
   assert.equal(new Set(res.loops[0].map(key)).size, 4, 'the hole itself is not degenerate');
 });
 
-test('a fragment with two holes refuses by name rather than guessing', () => {
+// Each hole cut out adds one face: N holes become N + 1 simple faces.
+test('a fragment with two holes splits into three simple faces', () => {
   const srf = quadSurface([0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0]);
   const res = fragmentBoundaries3D(srf, {
     outer: [[0, 0], [1, 0], [1, 1], [0, 1]],
@@ -156,8 +157,12 @@ test('a fragment with two holes refuses by name rather than guessing', () => {
       [[0.6, 0.6], [0.6, 0.8], [0.8, 0.8], [0.8, 0.6]],
     ],
   });
-  assert.equal(res.ok, false);
-  assert.match(res.reason, /2 holes/);
+  assert.ok(res.ok, res.reason);
+  assert.equal(res.loops.length, 3);
+  for (const loop of res.loops) {
+    const keys = loop.map((p) => p.map((c) => Math.round(c / 1e-9)).join('|'));
+    assert.equal(new Set(keys).size, keys.length, 'a face loop traverses each of its own corners once');
+  }
 });
 
 test('closed and unclosed trim-loop forms sew to exactly the same solid', () => {

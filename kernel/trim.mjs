@@ -288,8 +288,11 @@ export function pointInUVPolygon(loop, u, v, tol = 1e-9) {
 }
 // A classifier for one loop that answers exactly as pointInUVPolygon does,
 // for a loop asked about many points: its segments are binned by v, and a
-// point is tested only against the segments whose v-range (widened by tol)
-// covers it — the only ones that can be within tol of it or cross its ray.
+// point is tested only against the segments whose v-range covers it — the
+// only ones that can be within tol of it or cross its ray. The range is
+// widened by tol, by the 1e-12 of the segment's own length that the boundary
+// test lets its projection run past either end (1e-6 on a 1e6-long segment,
+// far more than tol), and by a few rounding steps of its coordinates.
 export function uvLoopClassifier(loop, tol = 1e-9) {
   const n = loop.length;
   if (n < 32) return (u, v) => pointInUVPolygon(loop, u, v, tol);
@@ -298,12 +301,15 @@ export function uvLoopClassifier(loop, tol = 1e-9) {
   const bins = Math.ceil(Math.sqrt(n)), h = (hi - lo) / bins || 1;
   const bin = (v) => Math.min(bins - 1, Math.max(0, Math.floor((v - lo) / h)));
   const cells = Array.from({ length: bins }, () => []);
+  let reach = tol;
   for (let k = 0; k < n; k++) {
     const a = loop[k][1], b = loop[(k + 1) % n][1];
-    for (let c = bin(Math.min(a, b) - tol); c <= bin(Math.max(a, b) + tol); c++) cells[c].push(k);
+    const w = tol + 1e-11 * Math.abs(b - a) + 8 * Number.EPSILON * Math.max(Math.abs(a), Math.abs(b));
+    if (w > reach) reach = w;
+    for (let c = bin(Math.min(a, b) - w); c <= bin(Math.max(a, b) + w); c++) cells[c].push(k);
   }
   return (u, v) => {
-    if (!(v >= lo - tol && v <= hi + tol)) return 'outside';
+    if (!(v >= lo - reach && v <= hi + reach)) return 'outside';
     const list = cells[bin(v)];
     for (const k of list) {
       const [u0, v0] = loop[k], [u1, v1] = loop[(k + 1) % n];

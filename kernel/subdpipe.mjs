@@ -24,7 +24,7 @@
 // the same reasoning.
 
 import { buildArcLengthTable, paramAtArcLength } from './curve.mjs';
-import { buildParallelTransportFrames } from './sweep.mjs';
+import { buildParallelTransportFrames, sectionRatioScaler, variableRadiusScaler } from './sweep.mjs';
 import { add, scale } from './vec3.mjs';
 // The subdivider's own key function, imported rather than re-derived — the
 // creases written here have to be the exact keys it reads.
@@ -74,7 +74,17 @@ export function subdPipeCage(rail, opts = {}) {
   const radius = opts.radius ?? 5;
   // `ring`: a section as [x, y] points in each frame's plane (pipeSectionRing);
   // absent, the ring is a circle of `radius`. `frameOpts` go to the frames.
+  // `ratioPoints` (with `baseRatio`) change the ring's width : length along the
+  // rail as sweep1Rigid's do (sectionRatioScaler). `radiusPoints` (with
+  // `baseRadius`, the radius the ring was built at) scale each station's ring
+  // by the radius there over the base, as sweep1Rigid's variable radius does;
+  // `radiusScale(frame, station, stations)` is the same factor from a caller
+  // that reads it some other way (a network tube cut from a longer stroke).
+  // Two or more breakpoints, or a function, or the cage is the constant tube.
   const section = Array.isArray(opts.ring) && opts.ring.length >= 3 ? opts.ring : null;
+  const ratioScale = sectionRatioScaler(rail, opts);
+  const radiusScale = typeof opts.radiusScale === 'function' ? opts.radiusScale
+    : variableRadiusScaler(rail, { radiusPoints: opts.radiusPoints, baseRadius: opts.baseRadius ?? radius });
   const facets = section ? section.length : Math.max(3, Math.round(opts.facets ?? 8));
   const segments = Math.max(1, Math.round(opts.segments ?? 4));
   const capStart = opts.capStart ?? 'none';
@@ -89,12 +99,19 @@ export function subdPipeCage(rail, opts = {}) {
 
   const vertices = [];
   const rings = [];
-  for (const f of frames) {
+  const ringScale = [];
+  for (let fi = 0; fi < frames.length; fi++) {
+    const f = frames[fi];
     const ring = [];
+    const [rx, ry] = ratioScale ? ratioScale(f) : [1, 1];
+    const k = radiusScale ? radiusScale(f, fi, frames.length) : 1;
+    if (!(k > 0) || !Number.isFinite(k)) throw new Error(`subdPipeCage: station ${fi} has no positive radius (scale ${k})`);
+    ringScale.push(k);
+    const kx = rx * k, ky = ry * k;
     for (let i = 0; i < facets; i++) {
       const a = (i / facets) * Math.PI * 2;
       const lx = section ? section[i][0] : radius * Math.cos(a), ly = section ? section[i][1] : radius * Math.sin(a);
-      const p = add(f.origin, add(scale(f.xAxis, lx), scale(f.yAxis, ly)));
+      const p = add(f.origin, add(scale(f.xAxis, lx * kx), scale(f.yAxis, ly * ky)));
       if (!p.every(Number.isFinite)) throw new Error('subdPipeCage: the rail produced a degenerate frame — a zero-length or self-reversing segment');
       ring.push(vertices.push(p) - 1);
     }
@@ -121,10 +138,12 @@ export function subdPipeCage(rail, opts = {}) {
   // start's outward is a freshly scaled array, never the same object, and
   // comparing components would re-derive what the caller already knows.)
   const f0 = frames[0], fN = frames[frames.length - 1];
-  const startRim = applyCap(capStart, rings[0], scale(f0.zAxis, -1), f0.origin, true);
-  const endRim = applyCap(capEnd, rings[rings.length - 1], fN.zAxis, fN.origin, false);
+  const startRim = applyCap(capStart, rings[0], scale(f0.zAxis, -1), f0.origin, true, ringScale[0]);
+  const endRim = applyCap(capEnd, rings[rings.length - 1], fN.zAxis, fN.origin, false, ringScale[ringScale.length - 1]);
 
-  function applyCap(style, ring, outward, origin, isStart) {
+  // `k`: the end ring's radius over `radius`, so a dome stands as tall as the
+  // ring it closes is wide.
+  function applyCap(style, ring, outward, origin, isStart, k) {
     if (style === 'flat') {
       // An n-gon is a legal Catmull-Clark face — superbCylinderCage's own
       // caps are exactly this, so nothing here special-cases face size.
@@ -138,7 +157,7 @@ export function subdPipeCage(rail, opts = {}) {
       // handles at any valence. It smooths into a dome rather than the exact
       // hemisphere the NURBS side revolves; a cage rounds by construction, it
       // does not interpolate.
-      const apex = vertices.push(add(origin, scale(outward, radius))) - 1;
+      const apex = vertices.push(add(origin, scale(outward, radius * k))) - 1;
       for (let i = 0; i < ring.length; i++) {
         const j = (i + 1) % ring.length;
         faces.push(isStart ? [ring[j], ring[i], apex] : [ring[i], ring[j], apex]);
@@ -151,7 +170,9 @@ export function subdPipeCage(rail, opts = {}) {
     return ring.slice();
   }
 
-  return { vertices, faces, creases, startRim, endRim };
+  // `ringScale` (each station's factor) only on a tube that varies, so a
+  // constant one comes back exactly as it always has.
+  return radiusScale ? { vertices, faces, creases, startRim, endRim, ringScale } : { vertices, faces, creases, startRim, endRim };
 }
 
 // Where a junction lives, and why it is not in this file.

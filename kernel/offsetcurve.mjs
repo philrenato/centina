@@ -465,6 +465,190 @@ function pruneChain(pts3, pts2, closed) {
   return { points: a3, pruned };
 }
 
+/* The offset of a closed loop, from its raw outline by winding. The raw offset
+   of a loop, with every inner corner run through its own vertex, runs the way
+   the source does, and the offset region is what it winds round at least once,
+   counted in the source's sense; folds wind zero or less and drop out whatever
+   order they cross in. The outline is cut wherever it crosses or touches itself
+   (a slot's walls offset past each other run along one line), coincident points
+   become one, and a piece is kept when the region lies on its inside side and
+   not its other side. Kept pieces chain into loops, each running the source's
+   way; at a point where several leave, the one next round from the arrival keeps
+   touching loops apart. Null when the outline neither crosses nor touches
+   itself; else { loops } (3D point lists: none when nothing is left, several
+   when the offset falls into separate pieces) or { broken } when the pieces do
+   not close. `sign` is the sign of the source's area. */
+function positiveFillLoops(a3, a2, sign) {
+  const N = a2.length;
+  let ext = 0;
+  for (const p of a2) ext = Math.max(ext, Math.abs(p[0]), Math.abs(p[1]));
+  const eps = 1e-9 * Math.max(1, ext);
+  const pts3 = [], pts2 = [], keyOf = new Map();
+  const idAt = (q2, q3) => {
+    const key = `${Math.round(q2[0] / eps)},${Math.round(q2[1] / eps)}`;
+    if (keyOf.has(key)) return keyOf.get(key);
+    keyOf.set(key, pts2.length); pts2.push(q2); pts3.push(q3);
+    return pts2.length - 1;
+  };
+  const vid = a2.map((q, i) => idAt(q, a3[i]));
+  const cuts = Array.from({ length: N }, () => []);
+  let touched = false;
+  for (let i = 0; i < N; i++) {
+    const p0 = a2[i], p1 = a2[(i + 1) % N];
+    const dx = p1[0] - p0[0], dy = p1[1] - p0[1], L2 = dx * dx + dy * dy;
+    if (!(L2 > 0)) continue;
+    const L = Math.sqrt(L2);
+    // Another vertex lying on this segment's interior cuts it there.
+    for (let k = 0; k < N; k++) {
+      if (k === i || k === (i + 1) % N) continue;
+      const q = a2[k];
+      if (Math.abs(dx * (q[1] - p0[1]) - dy * (q[0] - p0[0])) / L > eps) continue;
+      const t = ((q[0] - p0[0]) * dx + (q[1] - p0[1]) * dy) / L2;
+      if (t * L > eps && (1 - t) * L > eps) { cuts[i].push([t, vid[k]]); touched = true; }
+    }
+    for (let j = i + 2; j < N; j++) {
+      if (i === 0 && j === N - 1) continue;
+      const q0 = a2[j], q1 = a2[(j + 1) % N];
+      if (Math.max(p0[0], p1[0]) < Math.min(q0[0], q1[0]) || Math.max(q0[0], q1[0]) < Math.min(p0[0], p1[0])
+        || Math.max(p0[1], p1[1]) < Math.min(q0[1], q1[1]) || Math.max(q0[1], q1[1]) < Math.min(p0[1], p1[1])) continue;
+      if (!segmentsIntersect(p0, p1, q0, q1)) continue;
+      const t = segCrossParam(p0, p1, q0, q1), u = segCrossParam(q0, q1, p0, p1);
+      if (t === null || u === null) continue;
+      const A = a3[i], B = a3[(i + 1) % N];
+      const id = idAt([p0[0] + dx * t, p0[1] + dy * t], [A[0] + (B[0] - A[0]) * t, A[1] + (B[1] - A[1]) * t, A[2] + (B[2] - A[2]) * t]);
+      cuts[i].push([t, id]); cuts[j].push([u, id]);
+      touched = true;
+    }
+  }
+  if (!touched && pts2.length === N) return null;
+  const wind = (q) => {
+    let w = 0;
+    for (let i = 0; i < N; i++) {
+      const a = a2[i], b = a2[(i + 1) % N];
+      const side = (b[0] - a[0]) * (q[1] - a[1]) - (q[0] - a[0]) * (b[1] - a[1]);
+      if (a[1] <= q[1]) { if (b[1] > q[1] && side > 0) w++; } else if (b[1] <= q[1] && side < 0) w--;
+    }
+    return w;
+  };
+  const out = new Map(), seen = new Set();
+  for (let i = 0; i < N; i++) {
+    const list = [[0, vid[i]], ...cuts[i].sort((x, y) => x[0] - y[0]), [1, vid[(i + 1) % N]]];
+    for (let k = 0; k + 1 < list.length; k++) {
+      const a = list[k][1], b = list[k + 1][1];
+      if (a === b || seen.has(`${a}>${b}`)) continue;
+      const A = pts2[a], B = pts2[b];
+      const dx = B[0] - A[0], dy = B[1] - A[1], L = Math.hypot(dx, dy);
+      const h = Math.min(L / 4, 1e-6 * Math.max(1, ext));
+      const mx = (A[0] + B[0]) / 2, my = (A[1] + B[1]) / 2, nx = -dy / L, ny = dx / L;
+      const inL = sign * wind([mx + nx * h, my + ny * h]) >= 1, inR = sign * wind([mx - nx * h, my - ny * h]) >= 1;
+      if (inL === inR || inL !== (sign > 0)) continue;
+      seen.add(`${a}>${b}`);
+      if (!out.has(a)) out.set(a, []);
+      out.get(a).push({ a, b, used: false });
+    }
+  }
+  // Leaving a point, the next edge round from the arrival: clockwise with the
+  // region on the left, counter-clockwise with it on the right.
+  const next = (from, at) => {
+    const cands = (out.get(at) || []).filter((x) => !x.used);
+    if (cands.length < 2) return cands[0] || null;
+    const P = pts2[at], back = Math.atan2(pts2[from][1] - P[1], pts2[from][0] - P[0]);
+    const turn = (x) => { let a = sign * (back - Math.atan2(pts2[x.b][1] - P[1], pts2[x.b][0] - P[0])); while (a <= 0) a += 2 * Math.PI; while (a > 2 * Math.PI) a -= 2 * Math.PI; return a; };
+    return cands.reduce((best, x) => (turn(x) < turn(best) ? x : best));
+  };
+  const loops = [];
+  for (const list of out.values()) for (const e0 of list) {
+    if (e0.used) continue;
+    const loop = [];
+    let e = e0;
+    for (;;) {
+      e.used = true;
+      loop.push(e.a);
+      if (e.b === e0.a) break;
+      e = next(e.a, e.b);
+      if (!e) return { broken: true };
+    }
+    let area = 0;
+    for (let k = 0; k < loop.length; k++) { const p = pts2[loop[k]], q = pts2[loop[(k + 1) % loop.length]]; area += p[0] * q[1] - q[0] * p[1]; }
+    if (loop.length >= 3 && Math.abs(area / 2) > 1e-12 * Math.max(1, ext * ext)) loops.push(loop.map((id) => pts3[id]));
+  }
+  return { loops };
+}
+
+// Does a closed ring cross itself by more than `eps`? Each end of one segment
+// must stand clear of the other's line by more than eps on opposite sides, so
+// collinear runs (a miter's two halves on one line) are not read as crossings
+// from rounding in their last bits.
+function ringCrossesBeyond(R, eps) {
+  const n = R.length;
+  const off = (a, b, q) => { const dx = b[0] - a[0], dy = b[1] - a[1], L = Math.hypot(dx, dy); return L > 0 ? (dx * (q[1] - a[1]) - dy * (q[0] - a[0])) / L : 0; };
+  for (let i = 0; i < n; i++) {
+    const a = R[i], b = R[(i + 1) % n];
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      const c = R[j], d = R[(j + 1) % n];
+      const c1 = off(a, b, c), c2 = off(a, b, d), c3 = off(c, d, a), c4 = off(c, d, b);
+      if (((c1 > eps && c2 < -eps) || (c1 < -eps && c2 > eps)) && ((c3 > eps && c4 < -eps) || (c3 < -eps && c4 > eps))) return true;
+    }
+  }
+  return false;
+}
+
+/* What makes a closed result an offset of its loop. The offset of a closed
+   outline by d is the boundary of the points |d| from it on one side (a
+   positive d is the left of travel: the inside of a counter-clockwise loop
+   seen from +n). So a result that is one: winds the same way as the source (an
+   inward offset past the shape's inradius comes back inside out), encloses
+   some area, does not cross itself, lies wholly on its side (inside the source
+   for an inward offset, outside for an outward one), and, when `clearance` is
+   a number, has no vertex nearer the source than |d| less `clearance`.
+   Vertices only: a bevel's chord cuts its corner by design. Null when the
+   result is an offset of the loop, else the reason it is not. */
+export function closedOffsetWhy(source, result, distance, planeNormal, clearance = null) {
+  const n = normalize3(planeNormal);
+  if (!n) throw new Error('closedOffsetWhy: planeNormal must be a real, nonzero vector');
+  const frame = planeFrame(n);
+  const ring = (pts) => {
+    const out = [];
+    for (const p of pts) { const q = to2D(p, frame); if (!out.length || Math.hypot(q[0] - out[out.length - 1][0], q[1] - out[out.length - 1][1]) > 1e-12) out.push(q); }
+    if (out.length > 1 && Math.hypot(out[0][0] - out[out.length - 1][0], out[0][1] - out[out.length - 1][1]) <= 1e-12) out.pop();
+    return out;
+  };
+  const area = (P) => { let a = 0; for (let i = 0; i < P.length; i++) { const p = P[i], q = P[(i + 1) % P.length]; a += p[0] * q[1] - q[0] * p[1]; } return a / 2; };
+  const S = ring(source), R = ring(result);
+  if (S.length < 3) return 'has no outline to offset';
+  if (R.length < 3) return 'collapsed the outline';
+  let ext = 0;
+  for (const p of S) ext = Math.max(ext, Math.abs(p[0]), Math.abs(p[1]));
+  const areaS = area(S), areaR = area(R);
+  if (Math.abs(areaR) <= 1e-12 * Math.max(1, ext * ext)) return 'collapsed the outline';
+  if (Math.sign(areaR) !== Math.sign(areaS)) return 'turned the outline inside out';
+  if (ringCrossesBeyond(R, 1e-9 * Math.max(1, ext))) return 'crosses itself';
+  const inside = (q) => {
+    let c = false;
+    for (let i = 0, j = S.length - 1; i < S.length; j = i++) {
+      const a = S[i], b = S[j];
+      if ((a[1] > q[1]) !== (b[1] > q[1]) && q[0] < (b[0] - a[0]) * (q[1] - a[1]) / (b[1] - a[1]) + a[0]) c = !c;
+    }
+    return c;
+  };
+  const inward = distance * areaS > 0;
+  if (!R.every((q) => inside(q) === inward)) return inward ? 'reaches outside the outline' : 'reaches inside the outline';
+  if (clearance != null) {
+    const reach = Math.abs(distance) - clearance;
+    for (const q of R) {
+      for (let i = 0; i < S.length; i++) {
+        const a = S[i], b = S[(i + 1) % S.length];
+        const dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy;
+        const t = L2 > 0 ? Math.max(0, Math.min(1, ((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / L2)) : 0;
+        if (Math.hypot(a[0] + dx * t - q[0], a[1] + dy * t - q[1]) < reach) return 'comes nearer the outline than the distance';
+      }
+    }
+  }
+  return null;
+}
+
+
 // Public entry points
 
 function normalizeOpts(opts) {
@@ -523,15 +707,19 @@ function offsetPolylineSide(points, distance, n, opts) {
     const j = cornerJoin(points[(i + 1) % N], dirs[i], dirs[k], distance, n, opts);
     joinKinds.push(j.kind);
     if (j.limited) limited++;
+    if (opts.innerViaVertex && String(j.kind).startsWith('inner')) { cornerSegs[i] = [{ type: 'line', a: j.E1, b: points[(i + 1) % N] }, { type: 'line', a: points[(i + 1) % N], b: j.S2 }]; continue; }
     if (j.trimTo) { edges[i].b = j.trimTo; edges[k].a = j.trimTo; cornerSegs[i] = []; continue; }
     cornerSegs[i] = j.segments;
   }
+  // An edge the corners trimmed past its own length now runs backwards.
+  let reversed = 0;
+  for (let i = 0; i < edgeCount; i++) if (dot3(sub3(edges[i].b, edges[i].a), dirs[i]) < -1e-9) reversed++;
   const segments = [];
   for (let i = 0; i < edgeCount; i++) {
     if (dist3(edges[i].a, edges[i].b) > 1e-12) segments.push(edges[i]); // an inner miter can trim an edge to exactly zero length; emitting it would be an artifact
     if (cornerSegs[i]) for (const s of cornerSegs[i]) segments.push(s);
   }
-  return { segments, joinKinds, limited, dirFirst: dirs[0], dirLast: dirs[edgeCount - 1] };
+  return { segments, joinKinds, limited, reversed, dirFirst: dirs[0], dirLast: dirs[edgeCount - 1] };
 }
 
 // offsetPolyline — the main entry point for piecewise straight-segment curves
@@ -565,10 +753,11 @@ export function offsetPolyline(points, distance, planeNormal, opts = {}) {
     return { segments: segs, points: densifySegments(segs, o.arcTolerance), closed: o.closed, pruned: false, joins: [], miterLimitFallbacks: 0 };
   }
 
-  let segments, joins, limited, resultClosed;
+  let segments, joins, limited, resultClosed, reversedEdges = 0;
   if (o.closed) {
     const side = offsetPolylineSide(pts, distance, n, o);
     segments = side.segments; joins = side.joinKinds; limited = side.limited; resultClosed = true;
+    reversedEdges = side.reversed;
   } else if (o.capStart === 'none' && o.capEnd === 'none') {
     const side = offsetPolylineSide(pts, distance, n, o);
     segments = side.segments; joins = side.joinKinds; limited = side.limited; resultClosed = false;
@@ -592,7 +781,7 @@ export function offsetPolyline(points, distance, planeNormal, opts = {}) {
   const frame = planeFrame(n);
   let outPoints = dropClosingDuplicate(densifySegments(segments, o.arcTolerance), resultClosed);
   let pruned = false;
-  if (o.prune) {
+  if (o.prune && !o.closed) {
     const res = pruneChain(outPoints, outPoints.map((p) => to2D(p, frame)), resultClosed);
     pruned = res.pruned;
     if (pruned) {
@@ -603,6 +792,42 @@ export function offsetPolyline(points, distance, planeNormal, opts = {}) {
       const last = resultClosed ? outPoints.length : outPoints.length - 1;
       for (let i = 0; i < last; i++) segments.push({ type: 'line', a: outPoints[i], b: outPoints[(i + 1) % outPoints.length] });
     }
+  }
+  /* A closed offset is an offset of its loop or it is refused. The trimmed
+     outline above is the answer when it is one (closedOffsetWhy) and no edge of
+     it ran backwards. Otherwise (a fold, a slot whose walls pass each other, an
+     inward offset past the half-width that comes back inside out, a sharp corner
+     past the miter limit joined by a connector) the outline is rebuilt with each
+     inner corner run through its own vertex, and the offset is the region that
+     outline winds round (positiveFillLoops). One loop is the offset; none means
+     nothing is left; several mean the offset falls into separate pieces, which
+     one outline cannot carry. Whatever comes out is checked again. A raw,
+     unpruned offset is returned as asked. */
+  if (o.closed && o.prune) {
+    const refuse = (why) => new Error(`offset ${why} — the requested offset distance is larger than the shape itself can support on this side`);
+    let ext = 0;
+    for (const p of pts) ext = Math.max(ext, Math.abs(p[0]), Math.abs(p[1]), Math.abs(p[2]));
+    // A chord cuts its corner: a bevel's by design, an arc's sample chord by
+    // about the arc tolerance (the samples are even in the rational parameter,
+    // not in angle, so allow twice it); where two cross, the crossing sits that
+    // much nearer.
+    const chorded = joins.some((k) => String(k).startsWith('bevel'));
+    const clearance = chorded ? null : 1e-7 * Math.max(1, Math.abs(distance), ext) + (joins.includes('round') ? 2 * o.arcTolerance : 0);
+    const raw2 = outPoints.map((p) => to2D(p, frame));
+    if (reversedEdges || outPoints.length < 3 || ringCrossesBeyond(raw2, 1e-9 * Math.max(1, ext)) || closedOffsetWhy(pts, outPoints, distance, n, clearance)) {
+      const side = offsetPolylineSide(pts, distance, n, { ...o, innerViaVertex: true });
+      const wide = dropClosingDuplicate(densifySegments(side.segments, o.arcTolerance), true);
+      const fill = positiveFillLoops(wide, wide.map((p) => to2D(p, frame)), Math.sign(signedArea2(pts.map((p) => to2D(p, frame)))));
+      if (fill && fill.broken) throw refuse('crosses itself');
+      if (fill && fill.loops.length > 1) throw refuse('splits the outline into separate loops');
+      if (fill && !fill.loops.length) throw refuse('collapsed the outline');
+      outPoints = fill ? fill.loops[0] : wide;
+      pruned = true;
+      segments = [];
+      for (let i = 0; i < outPoints.length; i++) segments.push({ type: 'line', a: outPoints[i], b: outPoints[(i + 1) % outPoints.length] });
+    }
+    const why = closedOffsetWhy(pts, outPoints, distance, n, clearance);
+    if (why) throw refuse(why);
   }
   return { segments, points: outPoints, closed: resultClosed, pruned, joins, miterLimitFallbacks: limited };
 }

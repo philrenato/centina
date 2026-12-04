@@ -396,8 +396,8 @@ function pipeNetMiterCornerRings(tube, curve, facets, segments, radius) {
     const stretch = Math.min(1 / Math.cos(k.theta / 2), PIPE_NETWORK_MITER_LIMIT);
     const o = curvePoint(curve, k.u);
     ring.forEach((vi, i) => {
-      const a = (i / facets) * Math.PI * 2;
-      const d = add(scale(x, radius * Math.cos(a)), scale(y, radius * Math.sin(a)));
+      const a = (i / facets) * Math.PI * 2, rs = radius * (tube.ringScale ? tube.ringScale[s] : 1);
+      const d = add(scale(x, rs * Math.cos(a)), scale(y, rs * Math.sin(a)));
       tube.vertices[vi] = add(o, add(d, scale(bend, (stretch - 1) * dot(d, bend))));
     });
   }
@@ -483,6 +483,12 @@ function planarityResidual(pts) {
 //   sectionRing(radius) — a section that is not round: the [x, y] ring of
 //     `facets` points for a tube of that radius (pipeSectionRing), with
 //     `frameOpts` for its frames. Every tube's rim keeps `facets` vertices.
+//   radiusScaleByRail — one entry per rail, `null` or `(t) => factor`, t in
+//     0..1 along that rail as given: the tube's radius there over the shared
+//     one (a stroke drawn thicker and thinner). A tube cut from a split or
+//     joined stroke reads each station's factor from the stroke it lies on,
+//     by the nearest point; a junction takes each arm's factor where it meets
+//     the junction, for the pull-back and for the rim the hub bridges.
 //
 // Returns { ok: true, cages, junctions, junctionCounts, ... } or
 // { ok: false, reason } for a refusal the user can act on.
@@ -530,13 +536,32 @@ export function subdPipeNetwork(rails, opts = {}) {
   }
 
   const sectionOpts = (rr) => (typeof opts.sectionRing === 'function' ? { ring: opts.sectionRing(rr), frameOpts: opts.frameOpts || {} } : {});
-  const buildTube = (curve, cs, ce, rr = radius) => subdPipeCage(curve, { radius: rr, facets, segments, capStart: cs, capEnd: ce, crease, ...sectionOpts(rr) });
+  const buildTube = (curve, cs, ce, rr = radius, radiusScale = null) => subdPipeCage(curve, { radius: rr, facets, segments, capStart: cs, capEnd: ce, crease, ...sectionOpts(rr), ...(radiusScale ? { radiusScale } : {}) });
+  const byRail = Array.isArray(opts.radiusScaleByRail) && opts.radiusScaleByRail.some((f) => typeof f === 'function')
+    ? rails.map((_, i) => (typeof opts.radiusScaleByRail[i] === 'function' ? opts.radiusScaleByRail[i] : null)) : null;
+  // The factor at a point near rail i's own curve.
+  const factorOnRail = (i, point) => {
+    const c = rails[i], [u0, u1] = domainOf(c);
+    const near = closestPointOnCurve(c, point);
+    return { k: byRail[i]((near.u - u0) / Math.max(1e-12, u1 - u0)), distance: near.distance };
+  };
+  // The factor at a point of a tube cut from strokes `sources`: the nearest one's.
+  const factorAt = byRail ? (sources, point) => {
+    let best = null;
+    for (const i of sources) {
+      const got = byRail[i] ? factorOnRail(i, point) : { k: 1, distance: length(sub(closestPointOnCurve(rails[i], point).point, point)) };
+      if (!best || got.distance < best.distance) best = got;
+    }
+    return best ? best.k : 1;
+  } : null;
 
   // D3, welding off. N independent tubes, from the caller's own rails,
   // with no detection, no splitting and no insetting at all.
   if (!weld) {
     const cages = rails.map((r, i) => {
-      const cage = buildTube(cloneCurve(r), capStart, capEnd);
+      const [u0, u1] = domainOf(r);
+      const scaleOf = byRail && byRail[i] ? (frame) => byRail[i]((frame.u - u0) / Math.max(1e-12, u1 - u0)) : null;
+      const cage = buildTube(cloneCurve(r), capStart, capEnd, radius, scaleOf);
       return { vertices: cage.vertices, faces: cage.faces, creases: cage.creases, sourceRails: [i], railCount: 1, junctions: [], freeEndCount: 2 };
     });
     return { ok: true, welded: false, cages, junctions: [], junctionCounts: {}, junctionTotal: 0, splitCount: 0, tolerance: null, radius: radiusClamp };
@@ -552,7 +577,7 @@ export function subdPipeNetwork(rails, opts = {}) {
   const cages = [];
   for (const comp of det.components) {
     const built = buildComponent(comp, det, {
-      radius, facets, segments, capStart, capEnd, crease, junctionCrease, hubInsetFraction, tolerance, buildTube, junction, fitRadius: !!opts.fitRadius, railSafe,
+      radius, facets, segments, capStart, capEnd, crease, junctionCrease, hubInsetFraction, tolerance, buildTube, junction, fitRadius: !!opts.fitRadius, railSafe, factorAt,
     });
     if (!built.ok) return built;
     cages.push(built.cage);
@@ -697,13 +722,20 @@ function buildComponent(comp, det, cfg) {
     return buildArcLengthTable(w.curve, uMin, uMax).total;
   });
   const r = work.map((w) => (w && cfg.railSafe ? Math.min(radius, ...w.sources.map((i) => cfg.railSafe[i])) : radius));
+  // Each tube end's radius over its rail's: 1 without radiusScaleByRail. A
+  // junction reads its arms' radii as rAt, so a stroke drawn fat where it
+  // meets the junction is pulled back, and bridged, at that radius.
+  const es = work.map((w) => (w && cfg.factorAt
+    ? { start: cfg.factorAt(w.sources, endPointOf(w.curve, 'start')), end: cfg.factorAt(w.sources, endPointOf(w.curve, 'end')) }
+    : { start: 1, end: 1 }));
+  const rAt = (arm) => r[arm.rail] * es[arm.rail][arm.end];
   // A hull joint's per-arm pull-backs, solved together: each clears its
   // pairs, and each rim lies behind every other rim's plane (d_a >= d_b cos +
   // r_b sin, with a twentieth of a radius to spare), so every rim is a facet
   // of the hull. The second condition is a contraction by the cosine of the
   // tightest angle; it is iterated to rest. Unscaled, as the ports want them.
   const armBase = (info) => {
-    const N = info.arms.length, rad = info.arms.map((arm) => r[arm.rail]);
+    const N = info.arms.length, rad = info.arms.map(rAt);
     const d = rad.map((ra, a) => { let m = 0; for (let b = 0; b < N; b++) if (b !== a) m = Math.max(m, info.pair[a][b] * Math.max(ra, rad[b])); return m; });
     for (let it = 0; it < 200; it++) {
       let moved = 0;
@@ -722,7 +754,7 @@ function buildComponent(comp, det, cfg) {
   const insetFor = () => {
     const ins = work.map(() => ({ start: 0, end: 0 }));
     for (const info of junctionInfo) {
-      const fat = Math.max(...info.arms.map((arm) => r[arm.rail]));
+      const fat = Math.max(...info.arms.map(rAt));
       info.inset = info.factor * fat;
       if (info.pair) info.armD = armBase(info);
       info.arms.forEach((arm, a) => {
@@ -739,7 +771,7 @@ function buildComponent(comp, det, cfg) {
   const railJunctions = endJunctions.map((list) => [...new Set(list)]);
   const endsNow = (li) => railJunctions[li].map((info) => {
     if (info.pair) info.armD = armBase(info);
-    const fat = Math.max(...info.arms.map((arm) => r[arm.rail]));
+    const fat = Math.max(...info.arms.map(rAt));
     let e = 0;
     info.arms.forEach((arm, a) => { if (arm.rail === li) e += info.pair ? armInset(info, a) : info.factor * fat; });
     return { info, e };
@@ -800,7 +832,7 @@ function buildComponent(comp, det, cfg) {
               info.arms.forEach((other, b) => {
                 if (b === a) return;
                 const cap = target / (scale * info.pair[a][b]);
-                for (const rail of [arm.rail, other.rail]) if (r[rail] > cap) { r[rail] = cap; thinned = true; }
+                for (const e of [arm, other]) if (rAt(e) > cap) { r[e.rail] = cap / es[e.rail][e.end]; thinned = true; }
               });
               // The facet coupling can hold an end back past every pair: then
               // the rail and its arm's neighbors thin together.
@@ -808,8 +840,8 @@ function buildComponent(comp, det, cfg) {
             });
             continue;
           }
-          const fat = Math.max(...info.arms.map((arm) => r[arm.rail]));
-          for (const arm of info.arms) if (r[arm.rail] > k * fat) { r[arm.rail] = k * fat; thinned = true; }
+          const fat = Math.max(...info.arms.map(rAt));
+          for (const arm of info.arms) if (rAt(arm) > k * fat) { r[arm.rail] = (k * fat) / es[arm.rail][arm.end]; thinned = true; }
         }
       });
       if (!thinned) settled = true;
@@ -842,7 +874,7 @@ function buildComponent(comp, det, cfg) {
   const rimClear = (info, trimmed) => {
     const ends = info.arms.map((arm) => {
       const c = trimmed[arm.rail].curve;
-      return { p: endPointOf(c, arm.end), n: inwardDirectionAt(c, arm.end), r: r[arm.rail] };
+      return { p: endPointOf(c, arm.end), n: inwardDirectionAt(c, arm.end), r: rAt(arm) };
     });
     if (ends.some((e) => !e.n)) return true;
     const slack = 1e-6 * info.inset;
@@ -892,7 +924,15 @@ function buildComponent(comp, det, cfg) {
     const ce = atJunction[li].end ? 'none' : capEnd;
     if (!atJunction[li].start) freeEndCount++;
     if (!atJunction[li].end) freeEndCount++;
-    const tube = buildTube(trimmed[li].curve, cs, ce, r[li]);
+    // A junction-facing end ring takes that end's factor exactly, so the rim
+    // the hub bridges is the one the pull-back was measured for; every other
+    // station reads the stroke it lies on.
+    const scaleOf = cfg.factorAt ? (frame, i, n) => {
+      if (i === 0 && atJunction[li].start) return es[li].start;
+      if (i === n - 1 && atJunction[li].end) return es[li].end;
+      return cfg.factorAt(work[li].sources, frame.origin);
+    } : null;
+    const tube = buildTube(trimmed[li].curve, cs, ce, r[li], scaleOf);
     pipeNetMiterCornerRings(tube, trimmed[li].curve, cfg.facets, cfg.segments, r[li]);
     pipeNetClockRings(tube, cfg.facets, cfg.segments + 1);
     const f0 = cage.faces.length;
@@ -927,9 +967,9 @@ function buildComponent(comp, det, cfg) {
         const base = current.faces.length;
         let hullRims = armRims;
         if (info.viaPorts) {
-          const fat = Math.max(...info.arms.map((arm) => r[arm.rail]));
+          const fat = Math.max(...info.arms.map(rAt));
           hullRims = armRims.map((rim, k) => {
-            const t = info.dirs[k], rk = r[info.arms[k].rail];
+            const t = info.dirs[k], rk = rAt(info.arms[k]);
             const centre = add(info.point, scale(t, info.pair ? info.armD[k] : info.baseFactor * fat));
             const rimC = scale(rim.reduce((acc, vi) => add(acc, current.vertices[vi]), [0, 0, 0]), 1 / rim.length);
             const port = rim.map((vi) => {

@@ -15,6 +15,26 @@
 //             with matching end tangents so the start is not a seam.
 //   drawn     a closed planar curve, centered on its area centroid and turned
 //             into the frame's plane (pipeDrawnSectionLocal).
+//   oval      an exact ellipse, the circle scaled by 1/sqrt(ratio) along x and
+//             sqrt(ratio) along y (ratio = width : length, long axis on x).
+//   rect      a rectangle, height : width = ratio, long side on x, its corners
+//             rounded by exact quarter circles of radius softness * half the
+//             height. Softness 0 is four sharp corners, 1 a stadium (a circle
+//             at ratio 1).
+//   triangle  an equilateral triangle, one corner on +y, its corners rounded
+//             by exact arcs of radius softness * its inradius: 0 is sharp, 1 a
+//             circle.
+//   almond    a uniform cubic over an eight-point cage, smooth all the way
+//             round, tapered toward +x and -x, its height scaled to give `ratio`
+//             (width : length) exactly.
+//
+// A radius means one thing for round, oval, rect, triangle and almond: the
+// section's area is pi r^2, the area of the round section of that radius, so a
+// switch between those kinds keeps the tube's area (and its volume), and a
+// ratio or softness change neither swells nor shrinks it. Teardrop and lobes
+// keep their own radius (the circle's, the mean's). A sharp corner is a C0
+// knot (doubled, degree 2), as a teardrop's tip is; the sweep carries it as a
+// crease and a cap's tensor product carries it to the center.
 //
 // The ring a SuperB pipe builds its cage from is the section sampled at even
 // arc length from its start (pipeSectionRing). Caps for any section are tensor
@@ -23,15 +43,25 @@
 // the cap axis (pipeSectionCapSurface). For a circle this is exactly a revolve.
 
 import { makeArc, makeCircle } from './primitives.mjs';
+import { insertKnotOnce } from './knots.mjs';
 import { globalCurveInterpWithEndDerivs } from './interpolate.mjs';
 import { curvePoint, buildArcLengthTable, paramAtArcLength } from './curve.mjs';
 import { curvePlane } from './fiber.mjs';
 import { offsetCurve2D } from './offsetcurve.mjs';
 import { pipeBlendCapProfile } from './sweep.mjs';
 
-export const PIPE_SECTION_KINDS = ['round', 'teardrop', 'lobes', 'drawn'];
+export const PIPE_SECTION_KINDS = ['round', 'teardrop', 'lobes', 'drawn', 'oval', 'rect', 'triangle', 'almond'];
 export const PIPE_SECTION_LOBES_MIN = 2, PIPE_SECTION_LOBES_MAX = 12;
 export const PIPE_SECTION_DEPTH_MIN = 0.05, PIPE_SECTION_DEPTH_MAX = 0.6;
+export const PIPE_SECTION_RATIO_MIN = 0.15, PIPE_SECTION_RATIO_MAX = 1;
+export const PIPE_SECTION_SOFTNESS_MIN = 0, PIPE_SECTION_SOFTNESS_MAX = 1;
+export const PIPE_SECTION_RATIO_DEFAULT = 0.6, PIPE_SECTION_SOFTNESS_DEFAULT = 0.3;
+// Which shape parameters each kind reads; a kind not listed reads none.
+export const PIPE_SECTION_KIND_PARAMS = { lobes: ['lobes', 'depth'], oval: ['ratio'], rect: ['ratio', 'softness'], triangle: ['softness'], almond: ['ratio'] };
+const ALMOND_CAGE = [[0.8968, -0.2191], [1.0516, 0], [0.8968, 0.2191], [0, 0.4810], [-0.8968, 0.2191], [-1.0516, 0], [-0.8968, -0.2191], [0, -0.4810]]; // counter-clockwise
+// The width : length of the almond cage's own curve: its tip on the x axis and
+// its flank on the y axis are each (P0 + 4 P1 + P2) / 6 of three cage points.
+export const PIPE_SECTION_ALMOND_RATIO = (2 * 0.2191 + 4 * 0.4810) / (2 * 0.8968 + 4 * 1.0516);
 
 export function pipeSectionKind(spec) {
   const k = spec && spec.kind;
@@ -48,7 +78,184 @@ export function pipeSectionCurve(spec, radius) {
     const n = Math.round(clamp(spec.lobes ?? 3, PIPE_SECTION_LOBES_MIN, PIPE_SECTION_LOBES_MAX));
     return lobedSection(radius, n, clamp(spec.depth ?? 0.25, PIPE_SECTION_DEPTH_MIN, PIPE_SECTION_DEPTH_MAX));
   }
+  if (kind === 'oval') {
+    const q = pipeSectionRatio(spec);
+    return scaleSection(makeCircle([0, 0, 0], [1, 0, 0], [0, 1, 0], 1), radius / Math.sqrt(q), radius * Math.sqrt(q));
+  }
+  if (kind === 'rect' || kind === 'triangle' || kind === 'almond') {
+    const soft = pipeSectionSoftness(spec);
+    let unit, area;
+    if (kind === 'rect') ({ crv: unit, area } = roundedRectSection(pipeSectionRatio(spec), soft));
+    else if (kind === 'triangle') ({ crv: unit, area } = roundedTriangleSection(soft));
+    else { unit = almondSection(pipeSectionRatio(spec) / PIPE_SECTION_ALMOND_RATIO); area = sectionArea(unit); }
+    const k = radius * Math.sqrt(Math.PI / area);
+    return scaleSection(unit, k, k);
+  }
   return makeCircle([0, 0, 0], [1, 0, 0], [0, 1, 0], radius);
+}
+
+// The width : length a section of this spec is built at; 1 for a kind with no
+// ratio of its own.
+export function pipeSectionRatio(spec) {
+  if (!(PIPE_SECTION_KIND_PARAMS[pipeSectionKind(spec)] || []).includes('ratio')) return 1;
+  const r = Number(spec.ratio);
+  return Number.isFinite(r) ? clamp(r, PIPE_SECTION_RATIO_MIN, PIPE_SECTION_RATIO_MAX) : PIPE_SECTION_RATIO_DEFAULT;
+}
+function pipeSectionSoftness(spec) {
+  const s = Number(spec.softness);
+  return Number.isFinite(s) ? clamp(s, PIPE_SECTION_SOFTNESS_MIN, PIPE_SECTION_SOFTNESS_MAX) : PIPE_SECTION_SOFTNESS_DEFAULT;
+}
+
+// The farthest any control point of this spec's section stands from its
+// center, per unit radius: the reach a rail's tightest bend must clear. Null
+// for a drawn section, which has no radius.
+export function pipeSectionReachPerRadius(spec) {
+  if (pipeSectionKind(spec) === 'drawn') return null;
+  let m = 0;
+  for (const q of pipeSectionCurve(spec, 1).ctrlPts) m = Math.max(m, Math.hypot(q[0], q[1]));
+  return m;
+}
+
+function scaleSection(crv, sx, sy) {
+  return { degree: crv.degree, knots: crv.knots.slice(), ctrlPts: crv.ctrlPts.map((p) => [p[0] * sx, p[1] * sy, 0, p.length > 3 ? p[3] : 1]) };
+}
+
+// A closed degree-2 curve of straight runs and exact circular arcs joined end
+// to start, every span ending on a doubled knot as makeArc's own spans do. A
+// piece shorter than `eps` is left out, so softness 0 or 1 drops the
+// zero-length arc or run instead of leaving coincident control points.
+function piecewiseSection(pieces, eps) {
+  const ctrlPts = [];
+  let spans = 0;
+  const push = (pts) => { if (ctrlPts.length === 0) ctrlPts.push(pts[0]); for (let i = 1; i < pts.length; i++) ctrlPts.push(pts[i]); };
+  for (const pc of pieces) {
+    if (pc.line) {
+      const [a, b] = pc.line;
+      if (!(Math.hypot(b[0] - a[0], b[1] - a[1]) > eps)) continue;
+      push([[a[0], a[1], 0, 1], [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, 0, 1], [b[0], b[1], 0, 1]]);
+      spans += 1;
+    } else {
+      if (!(pc.radius > eps)) continue;
+      const arc = makeArc([pc.center[0], pc.center[1], 0], [1, 0, 0], [0, 1, 0], pc.radius, pc.start, pc.sweep);
+      push(arc.ctrlPts.map((q) => [q[0], q[1], 0, q[3]]));
+      spans += (arc.ctrlPts.length - 1) / 2;
+    }
+  }
+  const first = ctrlPts[0], last = ctrlPts[ctrlPts.length - 1];
+  ctrlPts[ctrlPts.length - 1] = [first[0], first[1], 0, last[3]];
+  const knots = [0, 0, 0];
+  for (let k = 1; k < spans; k++) knots.push(k, k);
+  knots.push(spans, spans, spans);
+  return { degree: 2, knots, ctrlPts };
+}
+
+// The rounded rectangle and triangle are each a core polygon grown by a disc
+// of radius rho (corner arcs of rho, sides pushed out by rho). Its area is the
+// core's, plus the core's perimeter times rho, plus pi rho^2; its inward offset
+// by w <= rho is the same core grown by rho - w, exactly.
+//
+// The rectangle at half-width 1: core half-sizes 1 - rho and ratio - rho,
+// rho = softness * ratio (half the height).
+function rectCore(spec) {
+  const ratio = pipeSectionRatio(spec), rho = pipeSectionSoftness(spec) * ratio;
+  return { rho, cw: 1 - rho, ch: ratio - rho };
+}
+// The triangle at inradius 1: core inradius 1 - rho, rho = softness.
+function triangleCore(spec) {
+  const rho = pipeSectionSoftness(spec);
+  return { rho, ri: 1 - rho };
+}
+function roundedRectSection(ratio, softness) {
+  const c = rectCore({ kind: 'rect', ratio, softness });
+  return rectFromCore(c.cw, c.ch, c.rho);
+}
+function roundedTriangleSection(softness) {
+  const c = triangleCore({ kind: 'triangle', softness });
+  return triangleFromCore(c.ri, c.rho);
+}
+// Starts on +x, mid-side.
+function rectFromCore(cw, ch, rho) {
+  const hw = cw + rho, hh = ch + rho;
+  const pieces = [
+    { line: [[hw, 0], [hw, ch]] },
+    { center: [cw, ch], radius: rho, start: 0, sweep: Math.PI / 2 },
+    { line: [[cw, hh], [-cw, hh]] },
+    { center: [-cw, ch], radius: rho, start: Math.PI / 2, sweep: Math.PI / 2 },
+    { line: [[-hw, ch], [-hw, -ch]] },
+    { center: [-cw, -ch], radius: rho, start: Math.PI, sweep: Math.PI / 2 },
+    { line: [[-cw, -hh], [cw, -hh]] },
+    { center: [cw, -ch], radius: rho, start: 1.5 * Math.PI, sweep: Math.PI / 2 },
+    { line: [[hw, -ch], [hw, 0]] },
+  ];
+  return { crv: piecewiseSection(pieces, 1e-9), area: 4 * cw * ch + 4 * (cw + ch) * rho + Math.PI * rho * rho };
+}
+
+// An equilateral core of inradius ri, a corner on +y, grown by rho. Starts
+// mid-side, on the side facing 30 degrees above +x. Each corner's arc turns
+// 120 degrees.
+function triangleFromCore(ri, rho) {
+  const R = 2 * ri; // an equilateral triangle's circumradius is twice its inradius
+  const ang = [-Math.PI / 6, Math.PI / 2, (7 * Math.PI) / 6];
+  const core = ang.map((a) => [R * Math.cos(a), R * Math.sin(a)]);
+  const nrm = [Math.PI / 6, (5 * Math.PI) / 6, (3 * Math.PI) / 2].map((a) => [Math.cos(a), Math.sin(a)]); // outward normal of side i, from core[i] to core[i + 1]
+  const off = (p, n) => [p[0] + n[0] * rho, p[1] + n[1] * rho];
+  const mid = [(core[0][0] + core[1][0]) / 2, (core[0][1] + core[1][1]) / 2];
+  const pieces = [{ line: [off(mid, nrm[0]), off(core[1], nrm[0])] }];
+  for (const i of [1, 2, 0]) {
+    const nIn = nrm[(i + 2) % 3], nOut = nrm[i];
+    pieces.push({ center: core[i], radius: rho, start: Math.atan2(nIn[1], nIn[0]), sweep: (2 * Math.PI) / 3 });
+    pieces.push({ line: [off(core[i], nOut), off(i === 0 ? mid : core[(i + 1) % 3], nOut)] });
+  }
+  const side = 2 * Math.sqrt(3) * ri;
+  return { crv: piecewiseSection(pieces, 1e-9), area: (Math.sqrt(3) / 4) * side * side + 3 * side * rho + Math.PI * rho * rho };
+}
+
+// The almond cage under a uniform periodic cubic, its y scaled by `yScale`,
+// clamped into one closed period: the cage is wrapped round 1 + 4p / n times
+// so the period sits clear of the unclamped ends, the period's two ends are
+// raised to full multiplicity by knot insertion (the shape does not change)
+// and the period is cut out. It starts at the +x tip, and its seam is as
+// smooth as everywhere else.
+function almondSection(yScale) {
+  const p = 3, n = ALMOND_CAGE.length, M = n + 4 * p;
+  const ctrlPts = [];
+  for (let i = 0; i < M; i++) { const q = ALMOND_CAGE[((i - p) % n + n) % n]; ctrlPts.push([q[0], q[1] * yScale, 0, 1]); }
+  const knots = [];
+  for (let i = 0; i < M + p + 1; i++) knots.push(i);
+  let c = { degree: p, knots, ctrlPts };
+  const a = p + 3, b = a + n; // at knot j the curve passes (P[j-3] + 4 P[j-2] + P[j-1]) / 6: cage points 0..2 at j = p + 3, the tip
+  for (let r = 0; r < p; r++) c = insertKnotOnce(c, a);
+  for (let r = 0; r < p; r++) c = insertKnotOnce(c, b);
+  const i0 = c.knots.indexOf(a), i1 = c.knots.lastIndexOf(b);
+  const subKnots = c.knots.slice(i0, i1 + 1);
+  const ctrl = c.ctrlPts.slice(i0, i0 + subKnots.length - p - 1).map((q) => [q[0], q[1], 0, 1]);
+  ctrl[ctrl.length - 1] = ctrl[0].slice();
+  return { degree: p, knots: subKnots.map((v) => v - a), ctrlPts: ctrl };
+}
+
+// The area of a closed, counter-clockwise, non-rational local section, by
+// Green's theorem: x y' - y x' over each knot span is a polynomial of degree
+// 2p - 1, which five-point Gauss-Legendre integrates exactly for p <= 5. The
+// derivative is the hodograph, from the control points.
+function sectionArea(crv) {
+  const g = [[-0.9061798459386640, 0.2369268850561891], [-0.5384693101056831, 0.4786286704993665], [0, 0.5688888888888889], [0.5384693101056831, 0.4786286704993665], [0.9061798459386640, 0.2369268850561891]];
+  const p = crv.degree, U = crv.knots, P = crv.ctrlPts;
+  const hod = { degree: p - 1, knots: U.slice(1, -1), ctrlPts: [] };
+  for (let i = 0; i + 1 < P.length; i++) {
+    const s = p / (U[i + p + 1] - U[i + 1]);
+    hod.ctrlPts.push([(P[i + 1][0] - P[i][0]) * s, (P[i + 1][1] - P[i][1]) * s, 0, 1]);
+  }
+  let A = 0;
+  for (let i = p; i < U.length - p - 1; i++) {
+    const u0 = U[i], u1 = U[i + 1];
+    if (!(u1 > u0)) continue;
+    const h = (u1 - u0) / 2, m = (u0 + u1) / 2;
+    for (const [x, w] of g) {
+      const q = curvePoint(crv, m + h * x), d = curvePoint(hod, m + h * x);
+      A += (w * h * (q[0] * d[1] - q[1] * d[0])) / 2;
+    }
+  }
+  return A;
 }
 
 function teardropSection(r) {
@@ -121,11 +328,27 @@ export function pipeSectionRing(local, facets) {
 }
 
 // The inner wall of a thick section: a teardrop or circle of the smaller radius
-// (an exact offset), any other kind offset inward along its normals.
+// (an exact offset); a rectangle or triangle the same core grown by rho - w
+// (exact while w <= rho; past that the core is inset by the rest and its
+// corners keep an arc of rho / 1000, so the inner wall has the outer one's
+// control structure, as a blend cap between them needs); any other kind
+// offset inward along its normals (offsetCurve2D moves a point along n x
+// tangent, inward on a counter-clockwise section, for a positive distance).
 export function pipeSectionInner(local, spec, radius, wall) {
   const kind = pipeSectionKind(spec);
   if ((kind === 'round' || kind === 'teardrop') && radius - wall > 0) return pipeSectionCurve(spec, radius - wall);
-  const inner = offsetCurve2D(local, -wall, [0, 0, 1]);
+  if (kind === 'rect' || kind === 'triangle') {
+    const unit = kind === 'rect' ? roundedRectSection(pipeSectionRatio(spec), pipeSectionSoftness(spec)) : roundedTriangleSection(pipeSectionSoftness(spec));
+    const k = radius * Math.sqrt(Math.PI / unit.area), w = wall / k;
+    const c = kind === 'rect' ? rectCore(spec) : triangleCore(spec);
+    const rhoIn = c.rho > 1e-9 ? Math.max(c.rho - w, c.rho * 1e-3) : 0;
+    const inset = w - c.rho + rhoIn;
+    const built = kind === 'rect'
+      ? (c.cw - inset > 0 && c.ch - inset >= 0 ? rectFromCore(c.cw - inset, c.ch - inset, rhoIn) : null)
+      : (c.ri - inset > 0 ? triangleFromCore(c.ri - inset, rhoIn) : null);
+    if (built && built.crv.ctrlPts.length === unit.crv.ctrlPts.length) return scaleSection(built.crv, k, k);
+  }
+  const inner = offsetCurve2D(local, wall, [0, 0, 1]);
   inner.ctrlPts = inner.ctrlPts.map((p) => [p[0], p[1], 0, p.length > 3 ? p[3] : 1]);
   return inner;
 }

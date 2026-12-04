@@ -482,21 +482,24 @@ export function infillBodyCheck(mesh) {
   const diag = vdist(bmin, bmax);
   if (!(diag > 0) || !Number.isFinite(diag)) return { ok: false, reason: 'the body has no extent' };
   const tol = diag * 1e-6; // float32 display meshes repeat a point to about 1e-7 of its magnitude
+  // Quantization cells as nested maps x -> y -> z -> welded index (number keys:
+  // a display mesh has hundreds of thousands of repeated vertices).
   const remap = new Int32Array(nv), pos = [], cellMap = new Map();
+  const cellGet = (x, y, z) => { const my = cellMap.get(x); if (!my) return undefined; const mz = my.get(y); return mz ? mz.get(z) : undefined; };
+  const cellSet = (x, y, z, idx) => { let my = cellMap.get(x); if (!my) { my = new Map(); cellMap.set(x, my); } let mz = my.get(y); if (!mz) { mz = new Map(); my.set(y, mz); } mz.set(z, idx); };
   for (let i = 0; i < nv; i++) {
-    const p = [P[3 * i], P[3 * i + 1], P[3 * i + 2]];
-    const key = p.map((v) => Math.round(v / tol)).join(',');
-    let idx = cellMap.get(key);
+    const px = P[3 * i], py = P[3 * i + 1], pz = P[3 * i + 2];
+    const qx = Math.round(px / tol), qy = Math.round(py / tol), qz = Math.round(pz / tol);
+    let idx = cellGet(qx, qy, qz);
     if (idx === undefined) {
       // Neighboring quantization cells, so two points a hair apart across
       // a cell boundary still weld.
-      const q = p.map((v) => Math.round(v / tol));
       outer: for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
-        const j = cellMap.get(`${q[0] + dx},${q[1] + dy},${q[2] + dz}`);
+        const j = cellGet(qx + dx, qy + dy, qz + dz);
         if (j !== undefined) { idx = j; break outer; }
       }
-      if (idx === undefined) { idx = pos.length / 3; pos.push(p[0], p[1], p[2]); }
-      cellMap.set(key, idx);
+      if (idx === undefined) { idx = pos.length / 3; pos.push(px, py, pz); }
+      cellSet(qx, qy, qz, idx);
     }
     remap[i] = idx;
   }

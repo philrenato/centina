@@ -20,6 +20,9 @@
 // is this shape, and nothing in it is specific to .3dm.
 import { fitSolidEdgeCurves, fitFaceLoops } from './brepfit.mjs';
 import { surfacePoint } from './surface.mjs';
+import { curvePoint } from './curve.mjs';
+import { degreeElevateCurve } from './knots.mjs';
+import { makeArc } from './primitives.mjs';
 
 // A gap in a trim loop is sometimes a pole, and a pole is a loop member.
 //
@@ -465,5 +468,621 @@ export function transformBrepRecord(record, applyToPoint) {
           : { edgeIndex: t.edgeIndex, reversed: t.reversed, curve: t.curve })),
       })),
     })),
+  };
+}
+
+// A model face the sew took as several pieces, given back as one record face.
+//
+// The sew builds from simple faces: a face with holes is cut into simple
+// pieces by straight (u,v) bridges between its loops, and a face closed on
+// itself is cut into two halves at its seam and half way round. Each piece is
+// a face of the record, so a file written from it shows every cut as a seam
+// across one face of the model. `faceSource[i]` names the model face record
+// face i came from (null where nothing is known); the pieces of one model face
+// are joined here into one face on their one surface:
+//  - an edge whose two trims are both in the group and run over one (u,v) path,
+//    in opposite directions, is a cut inside the face and goes;
+//  - an edge whose two trims are both in the group at different (u,v) is the
+//    surface's seam and stays, used twice by the one face;
+//  - the trims left are walked into loops, each trim's end to the next trim's
+//    start at the same vertex and the same (u,v); the one counter-clockwise loop
+//    is the outer and every clockwise one a hole, and together they enclose the
+//    area the pieces did.
+// A group that does not come apart that way keeps its pieces and is listed in
+// `kept` with the reason. Edges no trim uses any more are dropped and the rest
+// renumbered, surfaces likewise.
+function trimEndsUV(t) {
+  const c = t.curve;
+  const a = c.knots[c.degree], b = c.knots[c.knots.length - 1 - c.degree];
+  return [pcurvePoint(c, a), pcurvePoint(c, b)];
+}
+
+function trimSamplesUV(t, n) {
+  const c = t.curve;
+  const a = c.knots[c.degree], b = c.knots[c.knots.length - 1 - c.degree];
+  const out = [];
+  for (let i = 0; i <= n; i++) out.push(pcurvePoint(c, a + (b - a) * (i / n)));
+  return out;
+}
+
+function distanceToPolyline2D(p, pts) {
+  let best = Infinity;
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const l2 = dx * dx + dy * dy;
+    const s = l2 > 0 ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2)) : 0;
+    best = Math.min(best, Math.hypot(p[0] - a[0] - s * dx, p[1] - a[1] - s * dy));
+  }
+  return best;
+}
+
+function sameSurfaceData(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.degU !== b.degU || a.degV !== b.degV) return false;
+  const sameList = (x, y) => x.length === y.length && x.every((v, i) => v === y[i]);
+  if (!sameList(a.knotsU, b.knotsU) || !sameList(a.knotsV, b.knotsV)) return false;
+  if (a.ctrlNet.length !== b.ctrlNet.length) return false;
+  return a.ctrlNet.every((row, i) => row.length === b.ctrlNet[i].length && row.every((cp, j) => sameList(cp, b.ctrlNet[i][j])));
+}
+
+function mergeFaceGroup(record, faceIdx, vertexTolerance) {
+  const srf = record.surfaces[record.faces[faceIdx[0]].surfaceIndex];
+  for (const fi of faceIdx) {
+    if (!sameSurfaceData(record.surfaces[record.faces[fi].surfaceIndex], srf)) return { reason: 'its pieces do not lie on one surface as written' };
+  }
+  const uSpan = srf.knotsU[srf.knotsU.length - 1] - srf.knotsU[0];
+  const vSpan = srf.knotsV[srf.knotsV.length - 1] - srf.knotsV[0];
+  // One (u,v) path, or one place: fitted pcurves of one boundary agree to far
+  // less than this, and a seam's two copies are a whole period apart.
+  const pathTol = Math.hypot(uSpan, vSpan) * 1e-3;
+  const trims = [];
+  let pieceArea = 0;
+  for (const fi of faceIdx) {
+    for (const loop of record.faces[fi].loops) {
+      pieceArea += loopSignedAreaUV(loop);
+      for (const t of loop.trims) {
+        const e = t.singular ? null : record.edges[t.edgeIndex];
+        const p3 = e ? (t.reversed ? [e.end, e.start] : [e.start, e.end]) : [t.point, t.point];
+        trims.push({ t, uv: trimEndsUV(t), p3 });
+      }
+    }
+  }
+  const byEdge = new Map();
+  trims.forEach((x, i) => {
+    if (x.t.singular) return;
+    if (!byEdge.has(x.t.edgeIndex)) byEdge.set(x.t.edgeIndex, []);
+    byEdge.get(x.t.edgeIndex).push(i);
+  });
+  const drop = new Set();
+  for (const uses of byEdge.values()) {
+    if (uses.length === 1) continue;
+    if (uses.length > 2) return { reason: 'an edge is used more than twice inside the face' };
+    const [a, b] = uses.map((i) => trims[i]);
+    const rb = trimSamplesUV(b.t, 64);
+    const together = trimSamplesUV(a.t, 8).every((p) => distanceToPolyline2D(p, rb) <= pathTol);
+    if (a.t.reversed === b.t.reversed) return { reason: `a ${together ? 'cut inside the face' : 'seam'} is walked the same way from both sides` };
+    if (together) { drop.add(uses[0]); drop.add(uses[1]); }
+  }
+  const rest = trims.filter((_, i) => !drop.has(i));
+  if (!rest.length) return { reason: 'no boundary is left once the cuts go' };
+  const d3 = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+  const d2 = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
+  const used = new Array(rest.length).fill(false);
+  const loops = [];
+  for (let s = 0; s < rest.length; s++) {
+    if (used[s]) continue;
+    const walk = [s];
+    used[s] = true;
+    for (let guard = 0; ; guard++) {
+      if (guard > rest.length) return { reason: 'a loop does not close' };
+      const cur = rest[walk[walk.length - 1]];
+      const meets = (x) => d3(cur.p3[1], x.p3[0]) <= vertexTolerance;
+      const first = rest[walk[0]];
+      const closeD = meets(first) ? d2(cur.uv[1], first.uv[0]) : Infinity;
+      let best = -1, bestD = Infinity, nextD = Infinity;
+      for (let j = 0; j < rest.length; j++) {
+        if (used[j] || !meets(rest[j])) continue;
+        const d = d2(cur.uv[1], rest[j].uv[0]);
+        if (d < bestD) { nextD = bestD; bestD = d; best = j; } else if (d < nextD) nextD = d;
+      }
+      if (closeD <= pathTol && bestD > pathTol) break;
+      if (best < 0 || bestD > pathTol) return { reason: 'a loop does not close' };
+      if (nextD <= pathTol || closeD <= pathTol) return { reason: 'two boundaries meet at one corner of the face' };
+      walk.push(best);
+      used[best] = true;
+    }
+    loops.push({ trims: walk.map((i) => rest[i].t) });
+  }
+  const areas = loops.map((l) => loopSignedAreaUV(l));
+  const outers = areas.filter((a) => a > 0).length;
+  if (outers !== 1) return { reason: `the joined boundary has ${outers} counter-clockwise loops where a face has one` };
+  const total = areas.reduce((a, b) => a + b, 0);
+  if (!(Math.abs(total - pieceArea) <= Math.abs(pieceArea) * 1e-2)) return { reason: 'the joined loops do not enclose the area the pieces did' };
+  const order = loops.map((_, i) => i).sort((i, j) => areas[j] - areas[i]);
+  return {
+    face: {
+      surfaceIndex: record.faces[faceIdx[0]].surfaceIndex,
+      loops: order.map((i, k) => ({ loopType: k === 0 ? 'outer' : 'inner', trims: loops[i].trims })),
+    },
+  };
+}
+
+// Returns { record, merged, kept: [{ source, pieces, reason }] }; `merged`
+// counts the model faces now one record face that were several.
+export function mergeRecordFacesBySource(record, faceSource, opts = {}) {
+  if (!record || !record.ok || !Array.isArray(faceSource) || faceSource.length !== record.faces.length) {
+    return { record, merged: 0, kept: [] };
+  }
+  const tolerance = opts.tolerance ?? 1e-3;
+  const vertexTolerance = opts.vertexTolerance ?? Math.max(tolerance, 1e-9) * 10;
+  const groups = new Map();
+  faceSource.forEach((s, i) => {
+    if (s == null) return;
+    if (!groups.has(s)) groups.set(s, []);
+    groups.get(s).push(i);
+  });
+  const replaced = new Map();   // a merged group's first face -> the joined face; its others -> null
+  const kept = [];
+  let merged = 0;
+  for (const [source, idx] of groups) {
+    if (idx.length < 2) continue;
+    let res;
+    try { res = mergeFaceGroup(record, idx, vertexTolerance); } catch (err) { res = { reason: `the join failed: ${(err && err.message) || err}` }; }
+    if (!res.face) { kept.push({ source, pieces: idx.length, reason: res.reason }); continue; }
+    replaced.set(idx[0], res.face);
+    for (const i of idx.slice(1)) replaced.set(i, null);
+    merged++;
+  }
+  if (!merged) return { record, merged, kept };
+  const faces0 = [], sources = [];
+  record.faces.forEach((f, i) => {
+    const r = replaced.has(i) ? replaced.get(i) : f;
+    if (r) { faces0.push(r); sources.push(faceSource[i]); }
+  });
+  const edgeMap = new Map(), srfMap = new Map();
+  const edges = [], surfaces = [];
+  for (const f of faces0) {
+    if (!srfMap.has(f.surfaceIndex)) { srfMap.set(f.surfaceIndex, surfaces.length); surfaces.push(record.surfaces[f.surfaceIndex]); }
+    for (const l of f.loops) {
+      for (const t of l.trims) {
+        if (t.singular || edgeMap.has(t.edgeIndex)) continue;
+        edgeMap.set(t.edgeIndex, edges.length);
+        edges.push(record.edges[t.edgeIndex]);
+      }
+    }
+  }
+  const faces = faces0.map((f) => ({
+    surfaceIndex: srfMap.get(f.surfaceIndex),
+    loops: f.loops.map((l) => ({ loopType: l.loopType, trims: l.trims.map((t) => (t.singular ? t : { ...t, edgeIndex: edgeMap.get(t.edgeIndex) })) })),
+  }));
+  return {
+    record: { ...record, surfaces, edges, faces, faceSource: sources, stats: { ...(record.stats || {}), faces: faces.length, edges: edges.length, mergedFaces: merged } },
+    merged,
+    kept,
+  };
+}
+
+// One edge where the sew left several along one smooth run.
+//
+// The sew cuts a boundary wherever a bridge or a seam half met it, and the
+// face join above takes the cuts away but not the vertices they left: a round
+// hole's rim arrives as four arcs on both its sides, and a reader picking it in
+// another program gets one arc per click. Two edges are one edge when the point
+// between them is theirs alone (no third edge and no pole there), both separate
+// the same two faces, they run on through it without a corner, and every loop
+// that walks one walks the other straight after it. Such runs are joined:
+//  - the 3-D curve is the pieces end to end (exact), replaced by an exact
+//    circle when a closed run lies on one within the tolerance, and by a line
+//    when an open run lies on one;
+//  - each face's trims along the run become one trim whose pcurve is theirs
+//    end to end, in the loop's own order;
+//  - the run keeps the vertex it starts at; the ones inside it go.
+// A run that will not join that way keeps its pieces. Edges are renumbered.
+//
+// A corner is read off the faces, not off the edge curves. Two surfaces that are
+// smooth where they cross meet along a smooth curve, so a run between the same
+// two faces turns a corner at a vertex only where one of the faces is creased
+// there: an extrusion of a profile with corners is one surface with a crease up
+// each corner. The crease is the jump in that face's normal across the vertex,
+// read just either side of it along the two trims. The edge curves cannot answer
+// this: a fitted edge can hook in the last few hundredths of a millimetre
+// before its end, where the sampled boundary it was fitted to cuts inside the
+// outline by a tenth of a millimetre, and that turns its end tangent by tens of
+// degrees on a rim that is smooth. EDGE_RUN_CREASE_DEG is the jump that is a crease.
+const EDGE_RUN_CREASE_DEG = 5;
+
+function curveDomainOf(c) { return [c.knots[c.degree], c.knots[c.knots.length - 1 - c.degree]]; }
+function isPolynomialCurve(c) { return c.ctrlPts.every((p) => p.length < 4 || Math.abs(p[3] - 1) <= 1e-12); }
+
+// A curve's length, along a polyline of its samples.
+function sampledCurveLength(c, n = 64) {
+  const [a, b] = curveDomainOf(c);
+  let total = 0, prev = curvePoint(c, a);
+  for (let i = 1; i <= n; i++) {
+    const q = curvePoint(c, a + (b - a) * (i / n));
+    total += Math.hypot(q[0] - prev[0], q[1] - prev[1], q[2] - prev[2]);
+    prev = q;
+  }
+  return total;
+}
+// The unit normal of a surface at (u, v), from central differences small
+// against the domain, kept inside it.
+function surfaceNormalAt(srf, u, v) {
+  const u0 = srf.knotsU[0], u1 = srf.knotsU[srf.knotsU.length - 1];
+  const v0 = srf.knotsV[0], v1 = srf.knotsV[srf.knotsV.length - 1];
+  const hu = (u1 - u0) * 1e-6, hv = (v1 - v0) * 1e-6;
+  const cu = Math.min(u1 - hu, Math.max(u0 + hu, u)), cv = Math.min(v1 - hv, Math.max(v0 + hv, v));
+  const a = surfacePoint(srf, cu + hu, cv), b = surfacePoint(srf, cu - hu, cv);
+  const c = surfacePoint(srf, cu, cv + hv), d = surfacePoint(srf, cu, cv - hv);
+  const su = [a[0] - b[0], a[1] - b[1], a[2] - b[2]], sv = [c[0] - d[0], c[1] - d[1], c[2] - d[2]];
+  const n = [su[1] * sv[2] - su[2] * sv[1], su[2] * sv[0] - su[0] * sv[2], su[0] * sv[1] - su[1] * sv[0]];
+  const l = Math.hypot(n[0], n[1], n[2]);
+  return l > 0 ? n.map((x) => x / l) : null;
+}
+
+// How far a face's normal turns across the vertex where trim `tin` ends and
+// trim `tout` begins, in degrees: read a ten-thousandth of the domain from the
+// vertex along each trim. Null when it cannot be read.
+function creaseAcross(srf, tin, tout) {
+  const span = Math.hypot(srf.knotsU[srf.knotsU.length - 1] - srf.knotsU[0], srf.knotsV[srf.knotsV.length - 1] - srf.knotsV[0]);
+  const step = span * 1e-4;
+  const vIn = trimEndsUV(tin)[1], vOut = trimEndsUV(tout)[0];
+  const at = [(vIn[0] + vOut[0]) / 2, (vIn[1] + vOut[1]) / 2];
+  const toward = (t, back) => {
+    const [a, b] = curveDomainOf(t.curve);
+    const q = pcurvePoint(t.curve, back ? b - (b - a) * 0.01 : a + (b - a) * 0.01);
+    const d = [q[0] - at[0], q[1] - at[1]];
+    const l = Math.hypot(d[0], d[1]);
+    return l > 0 ? [at[0] + (d[0] / l) * step, at[1] + (d[1] / l) * step] : null;
+  };
+  const pa = toward(tin, true), pb = toward(tout, false);
+  if (!pa || !pb) return null;
+  const na = surfaceNormalAt(srf, pa[0], pa[1]), nb = surfaceNormalAt(srf, pb[0], pb[1]);
+  if (!na || !nb) return null;
+  const cos = na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2];
+  return Math.acos(Math.max(-1, Math.min(1, cos))) * 180 / Math.PI;
+}
+
+// Curves meeting end to start, as one: piece i over its share spans[i] of the
+// parameter (1 each when not given), the lower degrees raised to the highest,
+// the joints at full multiplicity. A
+// rational piece is taken only at the chain's own degree (raising one is not
+// exact in this form), and is reweighted so the joint weights agree.
+function joinCurvesEndToEnd(curves, spans = null) {
+  const p = Math.max(...curves.map((c) => c.degree));
+  let at = 0;
+  const H = (cp) => { const w = cp.length > 3 ? cp[3] : 1; return [cp[0] * w, cp[1] * w, cp[2] * w, w]; };
+  let knots = null, pts = null;
+  for (let i = 0; i < curves.length; i++) {
+    let c = curves[i];
+    if (c.degree < p) {
+      if (!isPolynomialCurve(c)) return null;
+      c = degreeElevateCurve({ degree: c.degree, knots: c.knots.slice(), ctrlPts: c.ctrlPts.map((q) => [q[0], q[1], q[2], 1]) }, p);
+    }
+    const [a, b] = [c.knots[0], c.knots[c.knots.length - 1]];
+    if (!(b > a)) return null;
+    const w = spans ? spans[i] : 1;
+    if (!(w > 0)) return null;
+    const k = c.knots.map((x) => at + w * (x - a) / (b - a));
+    at += w;
+    let h = c.ctrlPts.map(H);
+    if (!pts) { knots = k; pts = h; continue; }
+    const last = pts[pts.length - 1];
+    const s = last[3] / h[0][3];
+    h = h.map((q) => q.map((x) => x * s));
+    // the joint, where the two pieces agree to the loop's own tolerance, is their mean
+    pts[pts.length - 1] = last.map((x, j) => (x + h[0][j]) / 2);
+    knots = knots.slice(0, knots.length - 1).concat(k.slice(p + 1));
+    pts = pts.concat(h.slice(1));
+  }
+  return { degree: p, knots, ctrlPts: pts.map((q) => [q[0] / q[3], q[1] / q[3], q[2] / q[3], q[3]]) };
+}
+
+// A degree-1 run whose points all sit on its own chord is that chord.
+function straightenPolyline(c, tol) {
+  if (c.degree !== 1 || c.ctrlPts.length <= 2 || !isPolynomialCurve(c)) return c;
+  const a = c.ctrlPts[0], b = c.ctrlPts[c.ctrlPts.length - 1];
+  const d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  const L = Math.hypot(d[0], d[1], d[2]);
+  if (!(L > 0)) return c;
+  let last = 0;
+  for (const q of c.ctrlPts) {
+    const t = ((q[0] - a[0]) * d[0] + (q[1] - a[1]) * d[1] + (q[2] - a[2]) * d[2]) / (L * L);
+    const off = Math.hypot(q[0] - a[0] - t * d[0], q[1] - a[1] - t * d[1], q[2] - a[2] - t * d[2]);
+    if (off > tol || t < last - 1e-12) return c;
+    last = t;
+  }
+  const [k0, k1] = [c.knots[0], c.knots[c.knots.length - 1]];
+  return { degree: 1, knots: [k0, k0, k1, k1], ctrlPts: [a.slice(), b.slice()] };
+}
+
+// A closed run that lies on one circle, as that circle: through the run's own
+// start, turning the way the run turns. Null when any sample misses it by more
+// than `tol`.
+function closedRunAsCircle(curve, tol) {
+  const [a, b] = curveDomainOf(curve);
+  const N = 96;
+  const pts = [];
+  for (let i = 0; i < N; i++) pts.push(curvePoint(curve, a + (b - a) * (i / N)));
+  const P0 = pts[0];
+  const c0 = [0, 0, 0];
+  for (const q of pts) for (let k = 0; k < 3; k++) c0[k] += q[k] / N;
+  // Newell's normal of the sampled ring
+  const n = [0, 0, 0];
+  for (let i = 0; i < N; i++) {
+    const p = pts[i], q = pts[(i + 1) % N];
+    n[0] += (p[1] - q[1]) * (p[2] + q[2]);
+    n[1] += (p[2] - q[2]) * (p[0] + q[0]);
+    n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+  }
+  const nl = Math.hypot(n[0], n[1], n[2]);
+  if (!(nl > 0)) return null;
+  for (let k = 0; k < 3; k++) n[k] /= nl;
+  const dotn = (q) => (q[0] - c0[0]) * n[0] + (q[1] - c0[1]) * n[1] + (q[2] - c0[2]) * n[2];
+  // the plane through the run's start, so the circle passes through it exactly
+  const w0 = dotn(P0);
+  const ref = Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+  let ex = [ref[1] * n[2] - ref[2] * n[1], ref[2] * n[0] - ref[0] * n[2], ref[0] * n[1] - ref[1] * n[0]];
+  const exl = Math.hypot(ex[0], ex[1], ex[2]);
+  ex = ex.map((x) => x / exl);
+  const ey = [n[1] * ex[2] - n[2] * ex[1], n[2] * ex[0] - n[0] * ex[2], n[0] * ex[1] - n[1] * ex[0]];
+  const uv = pts.map((q) => {
+    const d = [q[0] - c0[0], q[1] - c0[1], q[2] - c0[2]];
+    return [d[0] * ex[0] + d[1] * ex[1] + d[2] * ex[2], d[0] * ey[0] + d[1] * ey[1] + d[2] * ey[2]];
+  });
+  // algebraic circle x^2 + y^2 + D x + E y + F = 0, least squares
+  const M = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], r = [0, 0, 0];
+  for (const [x, y] of uv) {
+    const row = [x, y, 1], z = -(x * x + y * y);
+    for (let i = 0; i < 3; i++) { r[i] += row[i] * z; for (let j = 0; j < 3; j++) M[i][j] += row[i] * row[j]; }
+  }
+  const det = (m) => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+  const D0 = det(M);
+  if (!(Math.abs(D0) > 0)) return null;
+  const sol = [0, 1, 2].map((c) => det(M.map((row, i) => row.map((x, j) => (j === c ? r[i] : x)))) / D0);
+  const cx = -sol[0] / 2, cy = -sol[1] / 2;
+  const center = [0, 1, 2].map((k) => c0[k] + cx * ex[k] + cy * ey[k] + w0 * n[k]);
+  const toStart = [P0[0] - center[0], P0[1] - center[1], P0[2] - center[2]];
+  const R = Math.hypot(toStart[0], toStart[1], toStart[2]);
+  if (!(R > tol)) return null;
+  const xAxis = toStart.map((x) => x / R);
+  let yAxis = [n[1] * xAxis[2] - n[2] * xAxis[1], n[2] * xAxis[0] - n[0] * xAxis[2], n[0] * xAxis[1] - n[1] * xAxis[0]];
+  // the way the run turns: an eighth of the way round from its start
+  const q = pts[N / 8];
+  if ((q[0] - P0[0]) * yAxis[0] + (q[1] - P0[1]) * yAxis[1] + (q[2] - P0[2]) * yAxis[2] < 0) yAxis = yAxis.map((x) => -x);
+  let worst = 0;
+  for (const q of pts) {
+    const d = [q[0] - center[0], q[1] - center[1], q[2] - center[2]];
+    const h = d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
+    const radial = Math.hypot(d[0] - h * n[0], d[1] - h * n[1], d[2] - h * n[2]) - R;
+    worst = Math.max(worst, Math.hypot(radial, h));
+  }
+  if (!(worst <= tol)) return null;
+  const circle = makeArc(center, xAxis, yAxis, R, 0, 2 * Math.PI, 4);
+  // start and end exactly on the run's vertex
+  circle.ctrlPts[0] = [P0[0], P0[1], P0[2], circle.ctrlPts[0][3]];
+  circle.ctrlPts[circle.ctrlPts.length - 1] = [P0[0], P0[1], P0[2], circle.ctrlPts[circle.ctrlPts.length - 1][3]];
+  return { curve: circle, deviation: worst };
+}
+
+// Returns { record, joined, runs: [{ pieces, kind }], kept: [{ pieces, reason }] };
+// `joined` counts the edges that went into a longer one.
+export function mergeRecordEdgeRuns(record, opts = {}) {
+  if (!record || !record.ok || !Array.isArray(record.edges) || !Array.isArray(record.faces)) {
+    return { record, joined: 0, runs: [], kept: [] };
+  }
+  const tol = opts.tolerance ?? 1e-3;
+  const creaseDeg = opts.creaseDeg ?? EDGE_RUN_CREASE_DEG;
+  const edges = record.edges;
+  // vertices as the writer mints them: one per distinct point within the tolerance
+  const vpts = [];
+  const vid = (p) => {
+    for (let i = 0; i < vpts.length; i++) if (samePoint(vpts[i], p, tol)) return i;
+    vpts.push(p);
+    return vpts.length - 1;
+  };
+  const ends = edges.map((e) => {
+    if (!e || !e.curve) return null;
+    const a = vid(e.start);
+    return { a, b: e.closed ? a : vid(e.end) };
+  });
+  const poles = new Set();
+  const uses = edges.map(() => []);
+  record.faces.forEach((f, fi) => f.loops.forEach((l, li) => l.trims.forEach((t, ti) => {
+    if (t.singular) { poles.add(vid(t.point)); return; }
+    if (uses[t.edgeIndex]) uses[t.edgeIndex].push({ fi, li, ti });
+  })));
+  const atVertex = new Map();
+  ends.forEach((en, ei) => {
+    if (!en) return;
+    for (const [v, end] of [[en.a, false], [en.b, true]]) {
+      if (!atVertex.has(v)) atVertex.set(v, []);
+      atVertex.get(v).push({ ei, end });
+    }
+  });
+  const facesOf = (ei) => uses[ei].map((u) => u.fi).sort((x, y) => x - y).join(',');
+  // A vertex the run goes straight through: two ends of two different edges,
+  // the same two faces either side, no turn.
+  const through = new Map();
+  for (const [v, list] of atVertex) {
+    if (list.length !== 2 || poles.has(v)) continue;
+    const [x, y] = list;
+    if (x.ei === y.ei) continue;
+    if (uses[x.ei].length !== 2 || uses[y.ei].length !== 2 || facesOf(x.ei) !== facesOf(y.ei)) continue;
+    // in each of the two faces, the trim that arrives at the vertex and the one that leaves it
+    let worst = 0;
+    for (const u of uses[x.ei]) {
+      const trims = record.faces[u.fi].loops[u.li].trims;
+      const n = trims.length;
+      const prev = trims[(u.ti - 1 + n) % n], next = trims[(u.ti + 1) % n];
+      const pair = !prev.singular && prev.edgeIndex === y.ei ? [prev, trims[u.ti]]
+        : !next.singular && next.edgeIndex === y.ei ? [trims[u.ti], next] : null;
+      const c = pair ? creaseAcross(record.surfaces[record.faces[u.fi].surfaceIndex], pair[0], pair[1]) : null;
+      if (c == null) { worst = Infinity; break; }
+      worst = Math.max(worst, c);
+    }
+    if (!(worst <= creaseDeg)) continue;
+    through.set(v, list);
+  }
+  if (!through.size) return { record, joined: 0, runs: [], kept: [] };
+  // Walk the runs. Each is a list of { ei, forward } end to end.
+  const taken = new Set();
+  const runs = [];
+  const nextAcross = (v, fromEi) => {
+    const list = through.get(v);
+    if (!list) return null;
+    const o = list[0].ei === fromEi ? list[1] : list[0];
+    return o.ei === fromEi ? null : o;
+  };
+  const walkFrom = (ei, forward) => {
+    const run = [{ ei, forward }];
+    taken.add(ei);
+    for (;;) {
+      const cur = run[run.length - 1];
+      const v = cur.forward ? ends[cur.ei].b : ends[cur.ei].a;
+      const o = nextAcross(v, cur.ei);
+      if (!o || taken.has(o.ei)) break;
+      taken.add(o.ei);
+      run.push({ ei: o.ei, forward: !o.end });
+    }
+    return run;
+  };
+  // runs that start at a vertex the run does not go through
+  ends.forEach((en, ei) => {
+    if (!en || taken.has(ei)) return;
+    const aThrough = through.has(en.a), bThrough = through.has(en.b);
+    if (aThrough && bThrough) return;
+    if (!aThrough && !bThrough) return;
+    runs.push(walkFrom(ei, !aThrough));
+  });
+  // rings with no such vertex: start at the first edge
+  ends.forEach((en, ei) => {
+    if (!en || taken.has(ei) || !through.has(en.a) || !through.has(en.b)) return;
+    runs.push(walkFrom(ei, true));
+  });
+  const newEdges = edges.slice();
+  const loopsOut = record.faces.map((f) => f.loops.map((l) => l.trims.slice()));
+  const replace = [];
+  const kept = [];
+  const done = [];
+  // Each piece takes a share of the joined parameter equal to its length, on
+  // the edge and on every pcurve along it alike, so a trim and its edge still
+  // agree piece for piece about where along the run a parameter is.
+  const pieceLength = new Map();
+  for (const run of runs) if (run.length > 1) for (const r of run) pieceLength.set(r.ei, sampledCurveLength(edges[r.ei].curve));
+  for (const run of runs) {
+    if (run.length < 2) continue;
+    const startV = run[0].forward ? ends[run[0].ei].a : ends[run[0].ei].b;
+    const last = run[run.length - 1];
+    const endV = last.forward ? ends[last.ei].b : ends[last.ei].a;
+    const closed = startV === endV;
+    // each loop the run passes through: its trims along the run, consecutive
+    const runEdges = new Set(run.map((r) => r.ei));
+    const loopKeys = new Set();
+    for (const r of run) for (const u of uses[r.ei]) loopKeys.add(`${u.fi}:${u.li}`);
+    const plans = [];
+    let reason = null;
+    for (const key of loopKeys) {
+      const [fi, li] = key.split(':').map(Number);
+      const trims = record.faces[fi].loops[li].trims;
+      const n = trims.length;
+      const on = trims.map((t) => !t.singular && runEdges.has(t.edgeIndex));
+      const count = on.filter(Boolean).length;
+      // A loop that walks the run twice (a seam) cannot be one trim per side here.
+      if (count !== run.length) { reason = 'a loop walks the run more than once'; break; }
+      // the run's first trim in this loop: chain order walked forward, or backward
+      const posOf = (ei) => trims.findIndex((t) => !t.singular && t.edgeIndex === ei);
+      const firstPos = posOf(run[0].ei);
+      const t0 = trims[firstPos];
+      const along = t0.reversed !== run[0].forward;
+      const startPos = along ? firstPos : posOf(last.ei);
+      const order = along ? run : run.slice().reverse();
+      let ok = true;
+      for (let k = 0; k < order.length; k++) {
+        const t = trims[(startPos + k) % n];
+        if (t.singular || t.edgeIndex !== order[k].ei || (t.reversed !== order[k].forward) !== along) { ok = false; break; }
+      }
+      if (!ok) { reason = 'the run\'s trims are not consecutive in a loop'; break; }
+      const pc = joinCurvesEndToEnd(order.map((r, k) => trims[(startPos + k) % n].curve), order.map((r) => pieceLength.get(r.ei)));
+      if (!pc) { reason = 'a pcurve along the run could not be joined'; break; }
+      plans.push({ fi, li, startPos, count: order.length, reversed: !along, curve: pc });
+    }
+    if (!reason && plans.length !== 2) reason = `the run is walked by ${plans.length} loops where an edge has two`;
+    let curve3 = null, kind = 'joined', deviation = 0;
+    if (!reason) {
+      const pieces = run.map((r) => (r.forward ? edges[r.ei].curve : reverseCurveInPlace(edges[r.ei].curve)));
+      curve3 = joinCurvesEndToEnd(pieces, run.map((r) => pieceLength.get(r.ei)));
+      if (!curve3) reason = 'the edge curves along the run could not be joined';
+      for (const r of run) deviation = Math.max(deviation, edges[r.ei].deviation || 0);
+    }
+    if (reason) { kept.push({ pieces: run.length, reason }); continue; }
+    const straight = straightenPolyline(curve3, tol);
+    if (straight !== curve3) { curve3 = straight; kind = 'line'; }
+    else if (closed) {
+      const circ = closedRunAsCircle(curve3, tol);
+      if (circ) { curve3 = circ.curve; kind = 'circle'; deviation = Math.max(deviation, circ.deviation); }
+    }
+    const cps = curve3.ctrlPts;
+    const newIndex = run[0].ei;
+    newEdges[newIndex] = {
+      curve: curve3,
+      start: [cps[0][0], cps[0][1], cps[0][2]],
+      end: [cps[cps.length - 1][0], cps[cps.length - 1][1], cps[cps.length - 1][2]],
+      closed,
+      deviation: deviation || null,
+    };
+    for (const r of run.slice(1)) newEdges[r.ei] = undefined;
+    for (const p of plans) replace.push({ ...p, edgeIndex: newIndex });
+    done.push({ pieces: run.length, kind });
+  }
+  if (!done.length) return { record, joined: 0, runs: [], kept };
+  // rewrite the loops: each run's trims become one, the loop turned so the run does not wrap past its end
+  const byLoop = new Map();
+  for (const p of replace) {
+    const key = `${p.fi}:${p.li}`;
+    if (!byLoop.has(key)) byLoop.set(key, []);
+    byLoop.get(key).push(p);
+  }
+  for (const [key, plans] of byLoop) {
+    const [fi, li] = key.split(':').map(Number);
+    const trims = loopsOut[fi][li];
+    const n = trims.length;
+    const replacedAt = new Map(); // position -> new trim, or null to drop
+    for (const p of plans) {
+      for (let k = 0; k < p.count; k++) replacedAt.set((p.startPos + k) % n, null);
+      replacedAt.set(p.startPos, { edgeIndex: p.edgeIndex, reversed: p.reversed, curve: p.curve });
+    }
+    // begin the walk at a position no run continues into, so each run is written whole
+    let begin = 0;
+    for (let s = 0; s < n; s++) {
+      const prevDropped = replacedAt.has(s) && replacedAt.get(s) === null;
+      if (!prevDropped) { begin = s; break; }
+    }
+    const out = [];
+    for (let k = 0; k < n; k++) {
+      const pos = (begin + k) % n;
+      if (!replacedAt.has(pos)) out.push(trims[pos]);
+      else if (replacedAt.get(pos)) out.push(replacedAt.get(pos));
+    }
+    loopsOut[fi][li] = out;
+  }
+  // renumber the edges that are left
+  const remap = new Map();
+  const finalEdges = [];
+  newEdges.forEach((e, i) => { if (e !== undefined) { remap.set(i, finalEdges.length); finalEdges.push(e); } });
+  const faces = record.faces.map((f, fi) => ({
+    ...f,
+    loops: f.loops.map((l, li) => ({
+      ...l,
+      trims: loopsOut[fi][li].map((t) => (t.singular ? t : { ...t, edgeIndex: remap.get(t.edgeIndex) })),
+    })),
+  }));
+  const joined = done.reduce((a, d) => a + d.pieces - 1, 0);
+  return {
+    record: { ...record, edges: finalEdges, faces, stats: { ...(record.stats || {}), edges: finalEdges.length, joinedEdges: joined } },
+    joined,
+    runs: done,
+    kept,
   };
 }

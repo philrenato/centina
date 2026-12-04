@@ -16,7 +16,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   offsetPolyline, offsetPolyCurve, chainSelfIntersects,
-  offsetCurve2D, DEFAULT_MITER_LIMIT, DEFAULT_ARC_TOLERANCE,
+  offsetCurve2D, DEFAULT_MITER_LIMIT, DEFAULT_ARC_TOLERANCE, closedOffsetWhy,
 } from '../kernel/offsetcurve.mjs';
 import { makeArc, makeLine } from '../kernel/primitives.mjs';
 import { curvePoint, closestPointOnCurve } from '../kernel/curve.mjs';
@@ -590,4 +590,82 @@ test('offsetPolyCurve: caps and pruning work on a curved chain too, and a closed
   assert.ok(allFinite(capped.points));
   assert.equal(chainSelfIntersects(capped.points, NZ, true), false, 'the capped curved outline does not cross itself');
   assert.throws(() => offsetPolyCurve([arc, line], 5, NZ, { closed: true }), /must end where it starts/);
+});
+
+// 10. A closed offset is an offset of its loop, or it is refused
+
+const SQUARE40 = [[0, 0, 0], [40, 0, 0], [40, 40, 0], [0, 40, 0]];
+const TRI = [[0, 0, 0], [40, 0, 0], [20, 30, 0]]; // inradius 10.70
+const SHARP = [[0, 0, 0], [60, 0, 0], [0, 8, 0]]; // a 7.6 degree corner, past the miter limit; inradius 3.73
+const ELL = [[0, 0, 0], [40, 0, 0], [40, 10, 0], [10, 10, 0], [10, 40, 0], [0, 40, 0]];
+const STAR = []; for (let i = 0; i < 10; i++) { const r = i % 2 ? 8 : 20, a = i * Math.PI / 5; STAR.push([r * Math.cos(a), r * Math.sin(a), 0]); }
+const UU = [[0, 0, 0], [30, 0, 0], [30, 30, 0], [20, 30, 0], [20, 10, 0], [10, 10, 0], [10, 30, 0], [0, 30, 0]];
+const minDist = (pts, src) => Math.min(...pts.map((p) => distToPolyline(p, src, true)));
+const refused = (fn) => { try { fn(); return null; } catch (e) { return e.message; } };
+
+test('offsetPolyline closed: an inward offset past the inradius is refused, for a square, a triangle and a corner past the miter limit', () => {
+  for (const [pts, ok, past] of [[SQUARE40, 19.5, 20.5], [TRI, 10.6, 10.8], [SHARP, 3.7, 3.8]]) {
+    for (const join of ['miter', 'round', 'bevel']) {
+      const r = offsetPolyline(pts, ok, NZ, { closed: true, join });
+      assert.equal(closedOffsetWhy(pts, r.points, ok, NZ, null), null, `d=${ok} ${join} is an offset of the loop`);
+      assert.ok(signedArea2D(r.points.map((p) => [p[0], p[1]])) > 0, `d=${ok} ${join} keeps the winding`);
+      assert.equal(chainSelfIntersects(r.points, NZ, true), false);
+      for (const d of [past, past * 2, past * 10]) {
+        const why = refused(() => offsetPolyline(pts, d, NZ, { closed: true, join }));
+        assert.ok(why && /larger than the shape/.test(why), `d=${d} ${join} is refused (got ${why || 'a result'})`);
+      }
+    }
+  }
+});
+
+test('offsetPolyline closed: the sharp triangle inward stays inside, never nearer the loop than d (it came back inside out before)', () => {
+  for (const d of [1, 2, 3, 3.5]) {
+    const r = offsetPolyline(SHARP, d, NZ, { closed: true });
+    assert.ok(minDist(r.points, SHARP) > d - 1e-9, `d=${d}: min ${minDist(r.points, SHARP)}`);
+    assert.equal(closedOffsetWhy(SHARP, r.points, d, NZ, 1e-9), null);
+  }
+});
+
+test('offsetPolyline closed: outward offsets of an L, a star and a U always build, and a U\'s slot fills to the exact rectangle', () => {
+  for (const pts of [ELL, STAR, UU]) for (const join of ['miter', 'round', 'bevel']) for (const d of [-2, -6, -12, -30]) {
+    const r = offsetPolyline(pts, d, NZ, { closed: true, join });
+    assert.equal(closedOffsetWhy(pts, r.points, d, NZ, null), null, `d=${d} ${join}`);
+    if (join === 'miter') assert.ok(minDist(r.points, pts) > Math.abs(d) - 1e-9, `d=${d} miter never nearer than |d|`);
+  }
+  const r = offsetPolyline(UU, -6, NZ, { closed: true, join: 'miter' });
+  const a = signedArea2D(r.points.map((p) => [p[0], p[1]]));
+  assert.ok(Math.abs(a - 42 * 42) < 1e-6, `the slot is gone: a 42 x 42 square (area ${a})`);
+});
+
+test('offsetPolyline closed: inward on concave shapes builds while a piece is left, then refuses — split islands are refused, not dropped', () => {
+  // L, round joins: the exact offset; the corner pocket survives past the arms' half-width (to 10*sqrt2/(1+sqrt2) = 5.86).
+  const l = offsetPolyline(ELL, 5.5, NZ, { closed: true, join: 'round' });
+  assert.ok(minDist(l.points, ELL) > 5.5 - 0.03, 'the L corner pocket at 5.5 keeps its clearance');
+  assert.ok(/larger than the shape/.test(refused(() => offsetPolyline(ELL, 6, NZ, { closed: true, join: 'round' }))));
+  assert.ok(/larger than the shape/.test(refused(() => offsetPolyline(ELL, 5.5, NZ, { closed: true, join: 'miter' }))), 'miter: past the arms, nothing is left');
+  // Star: the centre survives to its inner radius 8 (round) and shrinks inward.
+  for (const d of [4, 7, 7.75]) assert.equal(closedOffsetWhy(STAR, offsetPolyline(STAR, d, NZ, { closed: true, join: 'round' }).points, d, NZ, 0.03), null, `star round d=${d}`);
+  assert.ok(/larger than the shape/.test(refused(() => offsetPolyline(STAR, 8.25, NZ, { closed: true, join: 'round' }))));
+  // U, round joins: past 5 the bar and arms vanish and the two bottom corners part into two islands.
+  assert.equal(closedOffsetWhy(UU, offsetPolyline(UU, 4, NZ, { closed: true, join: 'round' }).points, 4, NZ, 0.03), null);
+  const why = refused(() => offsetPolyline(UU, 5.25, NZ, { closed: true, join: 'round' }));
+  assert.ok(why && /separate loops/.test(why), `two islands are refused by name (${why})`);
+});
+
+test('offsetPolyline closed: prune:false returns the raw outline, which past the inradius is a point-reflected triangle only the clearance sees', () => {
+  const raw = offsetPolyline(TRI, 15, NZ, { closed: true, prune: false });
+  assert.ok(raw.points.length >= 3, 'the raw outline is returned as asked');
+  // Every edge ran past its partner: the loop is mirrored through a point, so it keeps its winding.
+  assert.equal(closedOffsetWhy(TRI, raw.points, 15, NZ, null), null);
+  assert.equal(closedOffsetWhy(TRI, raw.points, 15, NZ, 1e-9), 'comes nearer the outline than the distance');
+});
+
+test('closedOffsetWhy: names each way a result is no offset of its loop', () => {
+  const sq = SQUARE40;
+  assert.equal(closedOffsetWhy(sq, offsetPolyline(sq, 5, NZ, { closed: true }).points, 5, NZ, 1e-9), null);
+  assert.equal(closedOffsetWhy(sq, [[5, 5, 0], [35, 5, 0], [35, 35, 0], [5, 35, 0]].reverse(), 5, NZ, null), 'turned the outline inside out');
+  assert.equal(closedOffsetWhy(sq, [[5, 5, 0], [35, 35, 0], [35, 5, 0], [5, 35, 0]], 5, NZ, null) !== null, true);
+  assert.equal(closedOffsetWhy(sq, [[-5, 5, 0], [35, 5, 0], [35, 35, 0], [5, 35, 0]], 5, NZ, null), 'reaches outside the outline');
+  assert.equal(closedOffsetWhy(sq, [[2, 2, 0], [38, 2, 0], [38, 38, 0], [2, 38, 0]], 5, NZ, 1e-9), 'comes nearer the outline than the distance');
+  assert.equal(closedOffsetWhy(sq, [[5, 5, 0], [5, 5, 0], [5, 5, 0]], 5, NZ, null), 'collapsed the outline');
 });

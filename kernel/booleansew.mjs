@@ -47,6 +47,7 @@
 import { surfacePoint, surfaceClosure } from './surface.mjs';
 import { buildBrepSolid, brepVerdict, weldPoints } from './brepbuild.mjs';
 import { splitAnnulusTwoBridges } from './trimtess.mjs';
+import { pointInUVPolygon } from './trim.mjs';
 import { add, dot, length, scale, sub } from './vec3.mjs';
 import { classifyFragment, keepRuleFor } from './classify.mjs';
 
@@ -341,6 +342,69 @@ function harmonizeCutLines(uvLoops, cuts, srf) {
   return out;
 }
 
+/* Any number of holes, one at a time. The region starts as one face holding
+ * every hole. A hole is cut out of the face that holds it by
+ * `splitAnnulusTwoBridges`, whose two bridges must pass clear of that face's
+ * other holes as well as its own; each of those holes then lies wholly on one
+ * side of the bridges and stays a hole of that piece, to be cut out of it in
+ * turn. Every step divides a simple polygon with one hole into two simple
+ * polygons, so every piece is simple by induction. A bridge is one straight
+ * (u,v) segment between two vertices both pieces already carry: the same two
+ * points on both sides, so it welds by construction and is not a cut line to
+ * harmonize.
+ *
+ * A hole whose every bridge pair is blocked by holes still waiting may open
+ * once those are cut out, since their vertices become bridge ends, so a face
+ * tries each of its holes before the split refuses. Each finished piece is
+ * checked for what the welder needs and the induction promises — wound as the
+ * outer loop is, no (u,v) visited twice — and a split that fails refuses
+ * rather than hand the sew a wrong tiling.
+ */
+function splitHoledRegion(outer, holes) {
+  const outerArea = signedAreaUV(outer);
+  if (!(Math.abs(outerArea) > 0)) return { ok: false, reason: 'a holed fragment whose outer loop encloses no area' };
+  const sign = Math.sign(outerArea);
+  // A hole runs against the outer loop's direction; one handed over the other
+  // way bounds the same region, so it is reversed rather than refused.
+  const oriented = holes.map((h) => (Math.sign(signedAreaUV(h)) === sign ? h.slice().reverse() : h));
+  const plural = `a fragment with ${holes.length} hole${holes.length === 1 ? '' : 's'}`;
+  const faces = [{ loop: outer, holes: oriented }];
+  const done = [];
+  while (faces.length) {
+    const face = faces.pop();
+    if (!face.holes.length) { done.push(face.loop); continue; }
+    let split = null, cut = -1;
+    for (let k = 0; k < face.holes.length && !split; k++) {
+      const others = face.holes.filter((_, m) => m !== k);
+      split = splitAnnulusTwoBridges(face.loop, face.holes[k], 1e-9, others);
+      if (split) cut = k;
+    }
+    if (!split) {
+      return {
+        ok: false,
+        reason: face.holes.length === 1
+          ? `${plural} has no pair of independent, non-crossing bridges to split it into simple faces`
+          : `${plural} has a face holding ${face.holes.length} of them where no hole has two vertex-to-vertex bridges clear of the others`,
+      };
+    }
+    const pieces = split.map((loop) => ({ loop, holes: [] }));
+    for (let m = 0; m < face.holes.length; m++) {
+      if (m === cut) continue;
+      const [u, v] = face.holes[m][0];
+      const home = pieces.find((p) => pointInUVPolygon(p.loop, u, v) === 'inside');
+      if (!home) return { ok: false, reason: `${plural} was bridged so that one hole lies inside neither piece` };
+      home.holes.push(face.holes[m]);
+    }
+    faces.push(...pieces);
+  }
+  for (const loop of done) {
+    if (Math.sign(signedAreaUV(loop)) !== sign || repeatsAPoint(loop, 1e-12)) {
+      return { ok: false, reason: `${plural} split into a piece that is not a simple face` };
+    }
+  }
+  return { ok: true, loops: done };
+}
+
 /**
  * A fragment's boundary in the surface's own (u,v), split into simple faces
  * but not yet harmonized against anything.
@@ -366,14 +430,10 @@ export function fragmentUVLoops(srf, fragment) {
     if (wrapped) cutLines = wrapped.cuts;
   } else if (holes.length === 1 && collapsesIn3D(outer, srf)) {
     uvLoops = [holes[0].slice().reverse()];
-  } else if (holes.length === 1) {
-    const split = splitAnnulusTwoBridges(outer, holes[0]);
-    if (!split) {
-      return { ok: false, reason: 'a holed fragment has no pair of independent, non-crossing bridges to split it into two simple faces' };
-    }
-    uvLoops = split;
   } else {
-    return { ok: false, reason: `a fragment with ${holes.length} holes cannot yet be split into simple faces — only one hole is handled` };
+    const split = splitHoledRegion(outer, holes);
+    if (!split.ok) return split;
+    uvLoops = split.loops;
   }
 
   uvLoops = uvLoops.map(dropReversalSpikes).filter((l) => l.length >= 3);
@@ -942,13 +1002,24 @@ function stripClosingPoint(loop) {
  * real edges from a to b through this point".
  *
  * The route is additive — the absolute floor is checked first and unchanged,
- * so every T-junction it catches is still caught the same way. Known
- * limitation: faces that between them supply a chain from a to b through a
- * point that is not actually on this edge — a sliver sharing both endpoints
- * is the single-face version, and the cross-face version needs only that each
- * hop exist somewhere. Both would have to fall inside the relative bound
- * above. Nothing in this kernel is known to produce either, and a
- * vertex-level pinch from one would still have to pass the manifold checks.
+ * so every T-junction it catches is still caught the same way.
+ *
+ * An edge whose partner already exists is not asked at all. When some other
+ * loop carries (a,b) itself, the edge is paired and there is no T-junction to
+ * repair; any chain a -> ... -> b the edge set also holds is a different path
+ * between the same two corners. A thin wall makes one: a shell's 2 mm rim
+ * face carries the outer wall's whole top edge as its own outer side and its
+ * other three sides run a -> inner corner -> inner corner -> b, 2 mm off a
+ * 50 mm chord — inside the relative bound above. Spliced in, those two
+ * corners gave the outer wall the rim's inner edge, and the rim's sides read
+ * as shared by four faces.
+ *
+ * Known limitation: faces that between them supply a chain from a to b
+ * through a point that is not actually on this edge, while no loop carries
+ * (a,b) itself — a sliver sharing both endpoints whose own (a,b) side is
+ * subdivided, or a chain whose hops come from different faces. Both would
+ * have to fall inside the relative bound above, and a vertex-level pinch from
+ * one would still have to pass the manifold checks.
  */
 const T_JUNCTION_OFF_EDGE_TOLERANCE = 1e-9;
 // As a fraction of the edge's own length. A chord subtending a circle of
@@ -1068,11 +1139,15 @@ export function insertTJunctionVertices(loops, tolerance, loopGeom = null) {
     return -1;
   };
   const edgeSet = new Set();
+  // How many loops carry each welded edge: two means it is already paired.
+  const edgeLoops = new Map();
   for (const l of welded.loops) {
+    const mine = new Set();
     for (let i = 0; i < l.length; i++) {
       const x = l[i], y = l[(i + 1) % l.length];
-      if (x !== y) edgeSet.add(edgeKey(x, y));
+      if (x !== y) { edgeSet.add(edgeKey(x, y)); mine.add(edgeKey(x, y)); }
     }
+    for (const k of mine) edgeLoops.set(k, (edgeLoops.get(k) || 0) + 1);
   }
 
   return loops.map((loop, loopIndex) => {
@@ -1125,7 +1200,11 @@ export function insertTJunctionVertices(loops, tolerance, loopGeom = null) {
         }
       }
       if (candidates.length) {
-        for (const h of corroboratedSubdivision(a, b, candidates, idOf, edgeSet, own)) hits.push(h);
+        const ia = idOf(a), ib = idOf(b);
+        const paired = ia >= 0 && ib >= 0 && (edgeLoops.get(edgeKey(ia, ib)) || 0) >= 2;
+        if (!paired) {
+          for (const h of corroboratedSubdivision(a, b, candidates, idOf, edgeSet, own)) hits.push(h);
+        }
       }
       if (!hits.length) continue;
 

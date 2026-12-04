@@ -12,7 +12,7 @@
 
 import { curvePointAndTangent, curvePoint, grevilleAbscissae, closestPointOnCurve, buildArcLengthTable, paramAtArcLength, arcLengthAtParam, isCurveClosed, rationalCurveDerivs } from './curve.mjs';
 import { add, sub, scale, dot, cross, normalize, anyPerpendicular, length } from './vec3.mjs';
-import { chordLengthParams, averagingKnotVector, interpAtParams } from './interpolate.mjs';
+import { chordLengthParams, averagingKnotVector, interpAtParams, interpAtParamsMany } from './interpolate.mjs';
 import { concatTwoC0 } from './knots.mjs';
 import { denseWithInterior } from './loft.mjs';
 import { filletOpenPolyline, filletCornerArc, filletSegmentsToCurve, makeArc, revolve } from './primitives.mjs';
@@ -454,6 +454,61 @@ export function pipeSafeTubeRadius(rail, requested, samples = 257) {
   return { radius: safeMax, clamped: true, safeMax, minBendRadius: bend.radius, u: bend.u };
 }
 
+// A drawn thickness held clear of the rail's own bends. `pipeSafeTubeRadius`
+// limits one radius by the rail's tightest bend; drawn breakpoints vary the
+// radius along the rail, so a swelling placed on a tight bend can cross the
+// horn-torus boundary even when the base radius is safe. The test is local:
+// at each sampled station the reach (radius times `reachPerRadius`, 1 for a
+// round section, the section's reach over its mean radius otherwise) must stay
+// within the bend radius there over PIPE_SELF_INTERSECT_MARGIN.
+//
+// Where it does not, the returned breakpoints follow min(drawn, safe): every
+// drawn breakpoint (lowered where it sits on a bend), plus each sample inside
+// a lowered run and the sample on either side of it. Between kept points the
+// drawn profile is linear and the safe one is sampled at the rail's density,
+// so nothing changes away from the bend. `t` is the rail-parameter fraction
+// `variableRadiusScaler` reads. With nothing to lower the input array comes
+// back as it was, so an unaffected pipe is bit-identical.
+//
+// The report: `drawn` and `held` are the reach-free radii at the station kept
+// least, `t` where it is.
+export function bendSafeRadiusPoints(rail, radiusPoints, reachPerRadius = 1, samples = 257) {
+  const none = { radiusPoints, shrunk: false };
+  if (!Array.isArray(radiusPoints) || radiusPoints.length <= 1) return none;
+  const uMin = rail.knots[0], uMax = rail.knots[rail.knots.length - 1];
+  if (!(uMax > uMin)) return none;
+  const reach = reachPerRadius > 0 ? reachPerRadius : 1;
+  const st = [];
+  let worst = null;
+  for (let i = 0; i <= samples; i++) {
+    const t = i / samples;
+    const [, C1, C2] = rationalCurveDerivs(rail, uMin + (uMax - uMin) * t, 2);
+    const speed = length(C1);
+    const kappa = speed > 0 ? length(cross(C1, C2)) / (speed * speed * speed) : 0;
+    const safe = Number.isFinite(kappa) && kappa > 0 ? 1 / (kappa * PIPE_SELF_INTERSECT_MARGIN * reach) : Infinity;
+    const drawn = radiusAtT(radiusPoints, t);
+    const low = drawn > safe * (1 + 1e-9);
+    st.push({ t, drawn, safe, low });
+    if (low && (!worst || safe / drawn < worst.held / worst.drawn)) worst = { t, drawn, held: safe };
+  }
+  if (!worst) return none;
+  const keep = new Map();
+  const safeAt = (t) => {
+    const j = Math.min(samples - 1, Math.floor(t * samples));
+    const a = st[j], b = st[j + 1];
+    const f = (t - a.t) * samples;
+    if (!Number.isFinite(a.safe) || !Number.isFinite(b.safe)) return Number.isFinite(a.safe) && f < 0.5 ? a.safe : (Number.isFinite(b.safe) ? b.safe : Infinity);
+    return a.safe + f * (b.safe - a.safe);
+  };
+  for (const p of radiusPoints) keep.set(p.t, { t: p.t, radius: Math.min(p.radius, safeAt(Math.min(1, Math.max(0, p.t)))) });
+  for (let i = 0; i <= samples; i++) {
+    if (!(st[i].low || (i > 0 && st[i - 1].low) || (i < samples && st[i + 1].low))) continue;
+    if (!keep.has(st[i].t)) keep.set(st[i].t, { t: st[i].t, radius: Math.min(st[i].drawn, st[i].safe) });
+  }
+  const out = [...keep.values()].sort((a, b) => a.t - b.t);
+  return { radiusPoints: out, shrunk: true, t: worst.t, drawn: worst.drawn, held: worst.held };
+}
+
 // Dense arc-length-spaced rail parameters (every knot-span boundary exactly,
 // plus in-between samples per span — the station-plus-interior-samples
 // pattern sweepNProfiles uses) and the continuously evaluated
@@ -566,8 +621,8 @@ function denseRailFrames(rail, samplesPerSpan = null, frameOpts = {}) {
 }
 
 // Variable radius along a Sweep1 rail, within one curve: a single Pipe's rail
-// carries several radius breakpoints. Per-curve radius profiles across a
-// MultiPipe network are not built; `sweepNProfiles` and `sweep2` take no
+// carries several radius breakpoints. A MultiPipe sweeps each of its rails
+// with that rail's own breakpoints; `sweepNProfiles` and `sweep2` take no
 // radius options.
 //
 // Data model: `radiusPoints` is a list of `{t, radius}` breakpoints, `t` a
@@ -611,18 +666,68 @@ export function radiusAtT(radiusPoints, t) {
   return last.radius; // unreachable given the bounds checks above
 }
 
+// Exaggerate: each breakpoint's distance from the mean breakpoint radius,
+// scaled by `k`: r' = mean + k * (r - mean). k = 0 is a uniform tube at the
+// mean, k = 1 returns the points as given (copied, never recomputed, so a
+// recorded profile comes back to the bit), k = 2 doubles every swelling and
+// every pinch. The mean is the plain average of the breakpoint radii. A pinch
+// driven past zero is held at a twentieth of the mean, so a large k thins a
+// tube to a thread rather than turning it inside out. Returns a new array; the
+// input is never written.
+export function exaggerateRadiusPoints(radiusPoints, k) {
+  if (!Array.isArray(radiusPoints)) return radiusPoints;
+  const copy = radiusPoints.map((p) => ({ t: p.t, radius: p.radius }));
+  const kk = Number.isFinite(k) ? Math.max(0, k) : 1;
+  if (kk === 1 || copy.length === 0) return copy;
+  let sum = 0;
+  for (const p of copy) sum += p.radius;
+  const mean = sum / copy.length;
+  const floor = mean * 0.05;
+  for (const p of copy) p.radius = Math.max(floor, mean + kk * (p.radius - mean));
+  return copy;
+}
+
 // Builds a per-frame scale-factor function for `sweep1Rigid`/
 // `sweep1RigidResampled`, or `null` when there is nothing to scale (no
 // radiusOpts, or 0-1 breakpoints). On `null` the caller skips the scale
 // multiply entirely rather than multiplying by 1.0, so a constant-radius
 // sweep is bit-identical to an unscaled one.
-function variableRadiusScaler(rail, radiusOpts) {
+export function variableRadiusScaler(rail, radiusOpts) {
   const pts = radiusOpts && radiusOpts.radiusPoints;
   const baseRadius = radiusOpts && radiusOpts.baseRadius;
   if (!pts || pts.length <= 1 || !(baseRadius > 1e-9)) return null;
   const uMin = rail.knots[0], uMax = rail.knots[rail.knots.length - 1];
   const span = Math.max(1e-12, uMax - uMin);
   return (frame) => radiusAtT(pts, (frame.u - uMin) / span) / baseRadius;
+}
+
+// Section ratio along the rail. `ratioPoints` is a list of `{t, ratio}`
+// breakpoints on the same rail-parameter fraction as `radiusPoints`,
+// interpolated and clamped the same way; `ratio` is the section's width :
+// length (local y : local x) at `t`, and `baseRatio` the ratio the section was
+// built at (1 when absent). Each frame scales the section by 1 / sqrt(k) along
+// its x axis and sqrt(k) along its y, k = ratio(t) / baseRatio, so the section
+// keeps its area while its ratio changes, and the rail-direction offset (local
+// z) is untouched. Null with no valid breakpoint, so a sweep without ratio
+// points is bit-identical to one built before they existed.
+export const SWEEP_RATIO_MIN = 0.05, SWEEP_RATIO_MAX = 20;
+export function ratioAtT(ratioPoints, t) {
+  if (!ratioPoints || ratioPoints.length === 0) return null;
+  return radiusAtT(ratioPoints.map((p) => ({ t: p.t, radius: p.ratio })), t);
+}
+export function sectionRatioScaler(rail, radiusOpts) {
+  const raw = radiusOpts && radiusOpts.ratioPoints;
+  if (!Array.isArray(raw)) return null;
+  const pts = raw.filter((p) => p && Number.isFinite(p.t) && Number.isFinite(p.ratio) && p.ratio > 0);
+  if (pts.length === 0) return null;
+  const base = radiusOpts.baseRatio > 0 ? radiusOpts.baseRatio : 1;
+  const uMin = rail.knots[0], uMax = rail.knots[rail.knots.length - 1];
+  const span = Math.max(1e-12, uMax - uMin);
+  return (frame) => {
+    const q = Math.min(SWEEP_RATIO_MAX, Math.max(SWEEP_RATIO_MIN, ratioAtT(pts, (frame.u - uMin) / span)));
+    const s = Math.sqrt(q / base);
+    return [1 / s, s];
+  };
 }
 
 // Resampled path, for any rail whose control points are not guaranteed to
@@ -702,15 +807,17 @@ function variableRadiusScaler(rail, radiusOpts) {
 // phase offset avoids that. A periodic global curve interpolation, rather
 // than padding and trimming, is the likely correct construction.
 //
-// Size cap. interpAtParams solves a dense O(n^3) Gauss-Jordan system, sized
-// for sketched-curve control-point counts (tens, not thousands).
+// Size cap. The interpolation is banded (interpAtParamsMany, O(n) per
+// row), so the solve is not what this bounds: the cap bounds the
+// surface itself, whose rail direction carries one control point per sample.
 // denseRailFrames' sampling scales with the rail's knot-span count, not its
 // curvature: a smooth rail with many simple interior knots (a degree-3
 // interpolation through many points, such as a Curve Generator Lorenz or
 // Random-Walk curve) has no hard breaks, takes the `numSpans<=1` branch, and
 // hands its whole dense set (up to MAX_SPAN_SAMPLES per knot span) to one
-// interpAtParams call: ~6000 points for a ~100-span Lorenz curve, a
-// 6000x6000 solve that takes minutes. The set is subsampled by uniform
+// interpAtParams call: ~6000 points for a ~100-span Lorenz curve, a net
+// 6000 control points long (and, with the dense solve this once used, minutes
+// of solving). The set is subsampled by uniform
 // stride to MAX_DENSE_INTERP_POINTS, both domain endpoints kept exactly, as
 // other counts unbounded by construction are capped (MAX_LSYSTEM_SEGMENTS,
 // ArrayLinear's 500 copies). 300 points is far denser than the rail
@@ -726,29 +833,30 @@ function cappedDenseIndices(n) {
 function sweep1RigidResampled(rail, section, radiusOpts = null, frameOpts = {}) {
   const { denseFrames, vDense, hardBreakIdx } = denseRailFrames(rail, null, frameOpts);
   const scaler = variableRadiusScaler(rail, radiusOpts);
+  const ratioScaler = sectionRatioScaler(rail, radiusOpts);
   const numSpans = hardBreakIdx.length - 1;
   const capIdx = numSpans <= 1 ? cappedDenseIndices(vDense.length) : null;
   const vDenseCapped = capIdx ? capIdx.map((i) => vDense[i]) : vDense;
   let sharedDegV = null, sharedKnotsV = null;
-  const ctrlNet = section.ctrlPts.map(([sx, sy, sz, sw]) => {
-    const worldRow = denseFrames.map((f) => {
-      if (!scaler) return frameToWorld(f, [sx, sy, sz]);
-      const k = scaler(f);
-      return frameToWorld(f, [sx * k, sy * k, sz * k]);
-    });
-    if (numSpans <= 1) {
-      const worldRowCapped = capIdx ? capIdx.map((i) => worldRow[i]) : worldRow;
-      const dV = Math.min(3, vDenseCapped.length - 1);
-      const knotsV = averagingKnotVector(vDenseCapped, dV);
-      const localCtrl = interpAtParams(worldRowCapped, dV, vDenseCapped, knotsV);
-      if (sharedDegV === null) { sharedDegV = dV; sharedKnotsV = knotsV; }
-      return localCtrl.map(([x, y, z]) => [x, y, z, sw]);
-    }
-    let acc = null;
+  const worldRows = section.ctrlPts.map(([sx, sy, sz]) => denseFrames.map((f) => {
+    if (!scaler && !ratioScaler) return frameToWorld(f, [sx, sy, sz]);
+    const k = scaler ? scaler(f) : 1;
+    const [kx, ky] = ratioScaler ? ratioScaler(f) : [1, 1];
+    return frameToWorld(f, [sx * k * kx, sy * k * ky, sz * k]);
+  }));
+  // Every section point's row shares the parameters and knots, so each
+  // interpolation factors its collocation matrix once for all of them.
+  let rowCtrl;
+  if (numSpans <= 1) {
+    const dV = Math.min(3, vDenseCapped.length - 1);
+    const knotsV = averagingKnotVector(vDenseCapped, dV);
+    rowCtrl = interpAtParamsMany(worldRows.map((row) => (capIdx ? capIdx.map((i) => row[i]) : row)), dV, vDenseCapped, knotsV);
+    sharedDegV = dV; sharedKnotsV = knotsV;
+  } else {
+    let acc = worldRows.map(() => null);
     for (let s = 0; s < numSpans; s++) {
       const i0 = hardBreakIdx[s], i1 = hardBreakIdx[s + 1];
       const localVRaw = vDense.slice(i0, i1 + 1);
-      const localPts = worldRow.slice(i0, i1 + 1);
       // `averagingKnotVector` fixes ubar[0]===0/ubar[n]===1 (Eq 9.8's
       // clamped-end convention), so this span's slice of the global vDense is
       // shifted and scaled to [0,1] for that call, and its knots are then
@@ -759,15 +867,21 @@ function sweep1RigidResampled(rail, section, radiusOpts = null, frameOpts = {}) 
       const spanMin = localVRaw[0], spanMax = localVRaw[localVRaw.length - 1];
       const spanLen = Math.max(1e-12, spanMax - spanMin);
       const localVNorm = localVRaw.map((v) => (v - spanMin) / spanLen);
-      const dVLocal = Math.min(3, localPts.length - 1);
+      const dVLocal = Math.min(3, localVRaw.length - 1);
       const knotsNorm = averagingKnotVector(localVNorm, dVLocal);
-      const ctrlLocal = interpAtParams(localPts, dVLocal, localVNorm, knotsNorm);
       const knotsTrue = rescaleKnotsOnly(knotsNorm, spanMin, spanMax);
-      const spanCrv = { degree: dVLocal, knots: knotsTrue, ctrlPts: ctrlLocal };
-      acc = acc ? concatTwoC0(acc, spanCrv, dVLocal) : spanCrv;
+      const spanCtrl = interpAtParamsMany(worldRows.map((row) => row.slice(i0, i1 + 1)), dVLocal, localVNorm, knotsNorm);
+      acc = acc.map((a, r) => {
+        const spanCrv = { degree: dVLocal, knots: knotsTrue, ctrlPts: spanCtrl[r] };
+        return a ? concatTwoC0(a, spanCrv, dVLocal) : spanCrv;
+      });
     }
-    if (sharedDegV === null) { sharedDegV = acc.degree; sharedKnotsV = acc.knots; }
-    return acc.ctrlPts.map(([x, y, z]) => [x, y, z, sw]);
+    sharedDegV = acc[0].degree; sharedKnotsV = acc[0].knots;
+    rowCtrl = acc.map((a) => a.ctrlPts);
+  }
+  const ctrlNet = rowCtrl.map((ctrl, r) => {
+    const sw = section.ctrlPts[r][3];
+    return ctrl.map(([x, y, z]) => [x, y, z, sw]);
   });
   return {
     degU: section.degree, knotsU: section.knots,
@@ -946,9 +1060,11 @@ export function sweep1Rigid(rail, section, radiusOpts = null, frameOpts = {}) {
   const effectiveRail = applyMiterLimitFallback(rail);
   const frames = buildParallelTransportFrames(effectiveRail, [], frameOpts);
   const scaler = variableRadiusScaler(effectiveRail, radiusOpts);
+  const ratioScaler = sectionRatioScaler(effectiveRail, radiusOpts);
   const ctrlNet = section.ctrlPts.map(([sx, sy, sz, sw]) => frames.map((f) => {
     let x = sx, y = sy, z = sz;
     if (scaler) { const k = scaler(f); x *= k; y *= k; z *= k; }
+    if (ratioScaler) { const [kx, ky] = ratioScaler(f); x *= kx; y *= ky; }
     const world = add(f.origin, add(add(scale(f.xAxis, x), scale(f.yAxis, y)), scale(f.zAxis, z)));
     return [...world, sw];
   }));

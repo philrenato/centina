@@ -117,7 +117,7 @@ test('an inward-offset cylinder is exactly a cylinder of radius R - t — includ
   // t*(sqrt(2)-1). This is the exact place the Greville-normal offset breaks, so it is
   // checked directly rather than only through sampling.
   // (ctrlNet stores plain coordinates plus a weight — surface.mjs's own
-  // toHomogeneousNet is what multiplies through — so this reads cp[0]/cp[1]
+  // homogeneousAt is what multiplies through — so this reads cp[0]/cp[1]
   // directly, not cp/w.)
   const cornerIdeal = (R - T) * Math.SQRT2;
   const onCurveIdeal = R - T;

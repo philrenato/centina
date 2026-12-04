@@ -34,7 +34,7 @@ import { surfacePointAndPartials } from './surface.mjs';
 export const EDGES = ['u0', 'u1', 'v0', 'v1'];
 
 // `ctrlNet` stores plain positions with the weight alongside — it is not
-// pre-multiplied (toHomogeneousNet in surface.mjs does the multiplying).
+// pre-multiplied (homogeneousAt in surface.mjs does the multiplying).
 // Dividing by w here would move every control point of a rational surface;
 // with w = 1 the error would show only on rational nets such as a sphere or
 // cylinder.

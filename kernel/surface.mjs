@@ -8,16 +8,21 @@
 
 import { findSpan, basisFuns, basisFunsInto, dersBasisFuns } from './basis.mjs';
 
-function toHomogeneousNet(ctrlNet) {
-  return ctrlNet.map(row => row.map(([x, y, z, w]) => [x * w, y * w, z * w, w]));
+// One control point in homogeneous form. An evaluation reads only the
+// (degU+1)(degV+1) points its spans cover, so each is weighted where it is
+// read; weighting the whole net per call cost O(net) — a 96 x 96 fitted net
+// took ~135 us a point where the span alone takes ~1 us.
+function homogeneousAt(ctrlNet, i, j) {
+  const [x, y, z, w] = ctrlNet[i][j];
+  return [x * w, y * w, z * w, w];
 }
 
 export function surfacePointHomogeneous(srf, u, v) {
   assertSurface(srf, 'surfacePoint');
   const { degU: p, degV: q, knotsU: U, knotsV: V } = srf;
-  const Pw = toHomogeneousNet(srf.ctrlNet);
-  const n = Pw.length - 1;
-  const m = Pw[0].length - 1;
+  const net = srf.ctrlNet;
+  const n = net.length - 1;
+  const m = net[0].length - 1;
   const uspan = findSpan(n, p, u, U);
   const Nu = basisFuns(uspan, u, p, U);
   const vspan = findSpan(m, q, v, V);
@@ -27,7 +32,7 @@ export function surfacePointHomogeneous(srf, u, v) {
   for (let l = 0; l <= q; l++) {
     const s = [0, 0, 0, 0];
     for (let k = 0; k <= p; k++) {
-      const cp = Pw[uspan - p + k][vspan - q + l];
+      const cp = homogeneousAt(net, uspan - p + k, vspan - q + l);
       for (let c = 0; c < 4; c++) s[c] += Nu[k] * cp[c];
     }
     temp.push(s);
@@ -359,9 +364,9 @@ export function nearestCellDirection(fu, fv) {
 // applies per direction: Su = (Swu - wu*S)/w, Sv = (Swv - wv*S)/w.
 export function surfacePointAndPartials(srf, u, v) {
   const { degU: p, degV: q, knotsU: U, knotsV: V } = srf;
-  const Pw = toHomogeneousNet(srf.ctrlNet);
-  const n = Pw.length - 1;
-  const m = Pw[0].length - 1;
+  const net = srf.ctrlNet;
+  const n = net.length - 1;
+  const m = net[0].length - 1;
   const uspan = findSpan(n, p, u, U);
   const dersU = dersBasisFuns(uspan, u, p, 1, U); // dersU[0]=N, dersU[1]=N'
   const vspan = findSpan(m, q, v, V);
@@ -369,7 +374,7 @@ export function surfacePointAndPartials(srf, u, v) {
   const Sw = [0, 0, 0, 0], Swu = [0, 0, 0, 0], Swv = [0, 0, 0, 0];
   for (let k = 0; k <= p; k++) {
     for (let l = 0; l <= q; l++) {
-      const cp = Pw[uspan - p + k][vspan - q + l];
+      const cp = homogeneousAt(net, uspan - p + k, vspan - q + l);
       const Nu0 = dersU[0][k], Nu1 = dersU[1][k];
       const Nv0 = dersV[0][l], Nv1 = dersV[1][l];
       for (let c = 0; c < 4; c++) {
@@ -923,17 +928,19 @@ export function tessellationGridBreaks(srf, uRes, vRes, opts = {}) {
   if (!(uMax > uMin) || !(vMax > vMin)) return null;
   const n = net.length - 1, m = net[0].length - 1;
   const Pw = net.map((row) => row.map(([x, y, z, w]) => [x * w, y * w, z * w, w]));
-  const Nu = new Float64Array(p + 1), Nv = new Float64Array(q + 1);
   let bad = false;
   // Samples persist across refinement passes: a break, once placed, stays.
-  const memo = new Map();
+  // The samples share their parameters along rows and columns, so each u keeps
+  // its span and basis with its column of points, and each v its span and basis.
+  const memo = new Map(), vBasis = new Map();
   const ev = (u, v) => {
     let col = memo.get(u);
-    if (!col) { col = new Map(); memo.set(u, col); }
-    const hit = col.get(v);
+    if (!col) { const iu = findSpan(n, p, u, U), Nu = new Float64Array(p + 1); basisFunsInto(iu, u, p, U, Nu); col = { iu, Nu, pts: new Map() }; memo.set(u, col); }
+    const hit = col.pts.get(v);
     if (hit) return hit;
-    const iu = findSpan(n, p, u, U), iv = findSpan(m, q, v, V);
-    basisFunsInto(iu, u, p, U, Nu); basisFunsInto(iv, v, q, V, Nv);
+    let bv = vBasis.get(v);
+    if (!bv) { const iv = findSpan(m, q, v, V), Nv = new Float64Array(q + 1); basisFunsInto(iv, v, q, V, Nv); bv = { iv, Nv }; vBasis.set(v, bv); }
+    const iu = col.iu, Nu = col.Nu, iv = bv.iv, Nv = bv.Nv;
     let x = 0, y = 0, z = 0, w = 0;
     for (let k = 0; k <= p; k++) {
       const r = Pw[iu - p + k], a = Nu[k];
@@ -944,7 +951,7 @@ export function tessellationGridBreaks(srf, uRes, vRes, opts = {}) {
     }
     const P = [x / w, y / w, z / w];
     if (!Number.isFinite(P[0]) || !Number.isFinite(P[1]) || !Number.isFinite(P[2])) bad = true;
-    col.set(v, P);
+    col.pts.set(v, P);
     return P;
   };
   const R = opts.region;

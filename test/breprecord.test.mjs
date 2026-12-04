@@ -22,6 +22,7 @@ import { trivialTrimLoop } from '../kernel/trim.mjs';
 import { tessellateTrimmedSurface } from '../kernel/trimtess.mjs';
 import { intersectSurfacesComplete } from '../kernel/ssi.mjs';
 import { booleanSolids } from '../kernel/boolean.mjs';
+import { sewFragments } from '../kernel/booleansew.mjs';
 import { solidToBrepRecord, transformBrepRecord } from '../kernel/breprecord.mjs';
 import { revolve, makeLine } from '../kernel/primitives.mjs';
 
@@ -368,4 +369,25 @@ test('a moved record keeps its singular trims, their side, and moves their pole'
   assert.equal(t.iso, 3);
   assert.deepEqual(t.point, [10, 1, 0]);
   assert.equal(moved.faces[0].loops[0].trims[0].edgeIndex, 0);
+});
+
+// A cone's wall is periodic in v and collapses to its apex along u = 1, so a
+// half-wall's loop meets the apex twice: up one seam, down the other. The apex
+// projects to an arbitrary v, so the unwrap that follows cannot guess the
+// half-period step between those two trims: the wrong half gives a loop that
+// spans the whole period and closes with a 4.0 gap at the base, which is not
+// a pole, so the cone would not export as a solid. The apex is a singular trim
+// instead. The fixture is the app's
+// own sew input for a primitive cone.
+test('A cone becomes a closed solid: its apex is a singular trim on each half-wall', () => {
+  const fx = JSON.parse(fs.readFileSync(path.join(HERE, 'fixtures', 'cone_sew_pieces.json'), 'utf8'));
+  const sewn = sewFragments(fx.pieces, { tolerance: fx.tolerance });
+  assert.ok(sewn.ok, `the cone must sew first: ${sewn.reason}`);
+  const rec = solidToBrepRecord(sewn.solid, { tolerance: fx.tolerance });
+  assert.ok(rec.ok, `the record must build: ${rec.reason}`);
+  assert.equal(rec.stats.singularTrims, 2, 'one apex singular trim on each of the two half-walls');
+  const built = brepRecordToRhino(rhino, rec, fx.tolerance);
+  assert.ok(built && built.brep, `OpenNURBS rejected it — ${built && built.log}`);
+  assert.equal(built.log, '', 'valid with an empty log');
+  assert.equal(built.brep.isSolid, true, 'and closed');
 });

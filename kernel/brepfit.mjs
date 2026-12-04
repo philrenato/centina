@@ -271,7 +271,7 @@ export function fitSolidEdgeCurves(solid, opts = {}) {
 // crossing produces several pcurves for one 3-D chain, which is what the
 // topology needs, and is reported as such.
 import { projectPointsToSurfaceUV, seamOpenChains } from './trim.mjs';
-import { surfaceClosure } from './surface.mjs';
+import { surfaceClosure, surfacePoint } from './surface.mjs';
 
 // The face a half-edge sits on, and the surface under it.
 function faceSurfaceOf(halfEdge) {
@@ -377,6 +377,27 @@ export function fitHalfEdgePcurves(solid, fitted, opts = {}) {
 import { curvePoint } from './curve.mjs';
 function samePoint3(a, b, tol) {
   return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) <= tol;
+}
+// Which parameter is free at a projected point: 1 when the u-iso through it is
+// one 3-D point (v can be anything), 0 when the v-iso is, -1 when neither. Only
+// a point on a domain edge is asked — an interior collapse is not something
+// this kernel builds — and the iso is sampled across its whole span against
+// the point itself, at the projection's own tolerance.
+function poleFreeAxis(srf, uv, p, tol, samples = 6) {
+  const t = Math.max(tol, 1e-9);
+  const span = (k, d) => [k[d], k[k.length - 1 - d]];
+  const [u0, u1] = span(srf.knotsU, srf.degU), [v0, v1] = span(srf.knotsV, srf.degV);
+  const onEdge = (x, a, b) => Math.abs(x - a) <= (b - a) * 1e-9 || Math.abs(x - b) <= (b - a) * 1e-9;
+  const collapses = (at) => {
+    for (let i = 0; i <= samples; i++) {
+      const q = at(i / samples);
+      if (Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]) > t) return false;
+    }
+    return true;
+  };
+  if (onEdge(uv[0], u0, u1) && collapses((s) => surfacePoint(srf, uv[0], v0 + (v1 - v0) * s))) return 1;
+  if (onEdge(uv[1], v0, v1) && collapses((s) => surfacePoint(srf, u0 + (u1 - u0) * s, uv[1]))) return 0;
+  return -1;
 }
 
 // The ordered half-edges of one loop. A loop is a cycle through `next`, so the
@@ -524,14 +545,54 @@ export function fitFaceLoops(solid, fitted, opts = {}) {
       const loopProj = projectPointsToSurfaceUV(flat, srf, { tolerance: projectTolerance });
       if (!loopProj.ok) { faceBad = loopProj.reason; break; }
       const loopUV = loopProj.uv.map((q) => q.slice());
+      // A pole has no parameter along it. Where a domain edge collapses to one
+      // point (a cone's apex, a revolved disc's center) every value of the other
+      // parameter is the same 3-D point, so the projector returns whichever one
+      // its search ended on. Measured on a cone's half-wall: both seam-side
+      // trims arrived at the apex as (1, 4), so one trim ran up the v = 4 seam and
+      // the next started down the v = 2 one from the SAME (u,v) — and the step
+      // between them, a whole half-period, was the one the unwrap below had to
+      // guess. It guessed the other half, the loop came back spanning the
+      // full period, and its closing step was a 4.0 gap at the base that is not
+      // a pole at all. So a pole point takes its free parameter from the
+      // nearest non-pole point in its OWN trim, which is where that trim
+      // actually leaves the pole; the stretch between two trims meeting at
+      // the pole is then a run along the collapsed edge — the gap a singular
+      // trim describes — and the unwrap starts just after it rather than
+      // guessing across it.
+      const poleFree = loopUV.map((q, i) => poleFreeAxis(srf, q, flat[i], projectTolerance));
+      for (const [off, len] of spans) {
+        for (let k = 0; k < len; k++) {
+          const ai = poleFree[off + k];
+          if (ai < 0) continue;
+          let src = -1;
+          for (let d = 1; d < len && src < 0; d++) {
+            if (k - d >= 0 && poleFree[off + k - d] !== ai) src = off + k - d;
+            else if (k + d < len && poleFree[off + k + d] !== ai) src = off + k + d;
+          }
+          if (src >= 0) loopUV[off + k][ai] = loopUV[src][ai];
+        }
+      }
       const closureL = surfaceClosure(srf);
       for (const [ai, isClosed] of [[0, closureL.closedU], [1, closureL.closedV]]) {
         if (!isClosed) continue;
         const knots = ai === 0 ? srf.knotsU : srf.knotsV;
         const lo = knots[0], hi = knots[knots.length - 1], P = hi - lo;
         if (!(P > 0)) continue;
-        let prev = loopUV[0][ai], min = prev, max = prev;
-        for (let i = 1; i < loopUV.length; i++) {
+        // The walk begins just after the first step that runs along a pole in
+        // this parameter, so that step is the loop's closing one and is never
+        // unwrapped: its length in (u,v) is decided by the trims either side of
+        // it, which is the only thing that does decide it. Every other step is
+        // a sample-to-sample move along a real boundary and unwraps as before.
+        // With no such step the walk starts at 0, exactly as it always has.
+        const n = loopUV.length;
+        let start = 0;
+        for (let i = 0; i < n; i++) {
+          if (poleFree[i] === ai && poleFree[(i + 1) % n] === ai) { start = (i + 1) % n; break; }
+        }
+        let prev = loopUV[start][ai], min = prev, max = prev;
+        for (let k = 1; k < n; k++) {
+          const i = (start + k) % n;
           let d = loopUV[i][ai] - prev;
           d -= P * Math.round(d / P);
           prev += d;

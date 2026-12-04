@@ -109,10 +109,9 @@ test('a file authored in inches is not read as millimeters in silence', () => {
   doc.objects().addPoint([1, 2, 3], new rhino.ObjectAttributes());
   const back = importDocument(rhino, doc.toByteArray());
 
-  // Control — the file was read, and its tolerance came across.
-  assert.equal(back.tolerance, 0.001, 'Control: the file was read, so the reader ran');
-  assert.deepEqual(back.objects[0].point, [1, 2, 3], 'Control: the point was read');
-
-  assert.ok('units' in back, 'the read must say what unit system the file declares');
-  assert.equal(back.units, 'inches', 'and name it, so a millimeter-only caller can convert or refuse rather than silently mis-scale');
+  // The read converts into millimetres, tolerance included, and says so.
+  assert.ok(Math.abs(back.tolerance - 0.0254) < 1e-12, `the tolerance arrives in millimetres (${back.tolerance})`);
+  back.objects[0].point.forEach((v, k) => assert.ok(Math.abs(v - [25.4, 50.8, 76.2][k]) < 1e-9, `the point arrives in millimetres (${back.objects[0].point})`));
+  assert.equal(back.units, 'inches', 'the read names the unit system the file declares');
+  assert.equal(back.mmPerUnit, 25.4, 'and the factor it applied, so the caller can say the conversion');
 });

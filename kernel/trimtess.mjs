@@ -134,7 +134,18 @@ function distPointToSegment(p, a, b) {
 // loop in `allHoles`. This last check is what catches a candidate that's
 // technically non-crossing (e.g. leaving from a reflex vertex of a
 // non-convex outer) yet travels outside the trimmed region entirely.
-function bridgeIsValid(p, q, polys, outerLoop, allHoles, tol = 1e-9) {
+// `tests` (optional): classifiers for outerLoop and allHoles made once by a caller
+// that asks about many bridges; the same answers as pointInUVPolygon. The midpoint
+// is asked first: it is the cheap test, and every test must pass.
+function bridgeIsValid(p, q, polys, outerLoop, allHoles, tol = 1e-9, tests = null) {
+  const mx = (p[0] + q[0]) / 2, my = (p[1] + q[1]) / 2;
+  if (tests) {
+    if (tests.inOuter(mx, my) === 'outside') return false;
+    for (const t of tests.inHoles) if (t(mx, my) === 'inside') return false;
+  } else {
+    if (pointInUVPolygon(outerLoop, mx, my) === 'outside') return false;
+    for (const h of allHoles) if (pointInUVPolygon(h, mx, my) === 'inside') return false;
+  }
   for (const poly of polys) {
     const n = poly.length;
     for (let i = 0; i < n; i++) {
@@ -143,9 +154,6 @@ function bridgeIsValid(p, q, polys, outerLoop, allHoles, tol = 1e-9) {
       if (!samePt(a, p, tol) && !samePt(a, q, tol) && distPointToSegment(a, p, q) < tol) return false;
     }
   }
-  const mx = (p[0] + q[0]) / 2, my = (p[1] + q[1]) / 2;
-  if (pointInUVPolygon(outerLoop, mx, my) === 'outside') return false;
-  for (const h of allHoles) if (pointInUVPolygon(h, mx, my) === 'inside') return false;
   return true;
 }
 function samePt(a, b, tol) { return Math.hypot(a[0] - b[0], a[1] - b[1]) < tol; }
@@ -169,6 +177,21 @@ export function mergeLoopsKeyhole(outer, holes) {
   let merged = outer.slice();
   const remaining = holes.slice();
   const allHoles = holes; // fixed for the whole merge — every candidate's midpoint must stay outside all of them, not just the ones left to process
+  // A hole is asked only whether a midpoint is inside it, and a point beyond
+  // its box (widened past rounding) has an even count of ray crossings, so
+  // the box answers first; with hundreds of small holes that is most asks.
+  const holeTest = (h) => {
+    const c = uvLoopClassifier(h);
+    let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
+    for (const p of h) {
+      if (!Number.isFinite(p[0]) || !Number.isFinite(p[1])) return c; // a broken loop's crossings need not pair
+      if (p[0] < u0) u0 = p[0]; if (p[0] > u1) u1 = p[0]; if (p[1] < v0) v0 = p[1]; if (p[1] > v1) v1 = p[1];
+    }
+    const m = 1e-9 + 8 * Number.EPSILON * Math.max(Math.abs(u0), Math.abs(u1), Math.abs(v0), Math.abs(v1));
+    u0 -= m; u1 += m; v0 -= m; v1 += m;
+    return (u, v) => (u >= u0 && u <= u1 && v >= v0 && v <= v1 ? c(u, v) : 'outside');
+  };
+  const tests = { inOuter: uvLoopClassifier(outer), inHoles: allHoles.map(holeTest) };
   let waited = 0;
   while (remaining.length) {
     const hole = remaining.shift();
@@ -176,20 +199,39 @@ export function mergeLoopsKeyhole(outer, holes) {
     // order, and the first that validates. Validating only until then, rather
     // than every pair nearer than the best so far, is what keeps a dense
     // loop with holes from costing (merged x hole) full validations.
-    const cand = [];
+    // In windows of the nearest: the distances alone sorted (a typed array, no
+    // comparator), then each window's pairs — every pair whose distance falls
+    // between two thresholds — sorted by (distance, i, j) and tried. The windows
+    // partition the distances, so this is the full sorted order, built only as
+    // far as the first bridge that validates. Each window is twice the last:
+    // building one scans every pair, so where most bridges fail (a hole that
+    // waits, or none can reach) fixed windows would cost pairs^2 / 256.
+    const nm = merged.length * hole.length;
+    const dist = new Float64Array(nm);
+    let count = 0;
     for (let i = 0; i < merged.length; i++) {
+      const p = merged[i];
       for (let j = 0; j < hole.length; j++) {
-        const p = merged[i], q = hole[j];
+        const q = hole[j];
         const dx = p[0] - q[0], dy = p[1] - q[1];
         const distSq = dx * dx + dy * dy;
-        if (distSq < 1e-18) continue; // degenerate coincident bridge, skip
-        cand.push([distSq, i, j]);
+        dist[i * hole.length + j] = distSq;
+        if (distSq >= 1e-18) count++; // a degenerate coincident bridge is skipped
       }
     }
-    cand.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+    const sorted = dist.filter((d) => d >= 1e-18).sort();
+    const polys = [merged, hole, ...remaining];
     let best = null;
-    for (const [, i, j] of cand) {
-      if (bridgeIsValid(merged[i], hole[j], [merged, hole, ...remaining], outer, allHoles)) { best = { i, j }; break; }
+    for (let w0 = 0, below = -Infinity, size = 256; w0 < count && !best; size *= 2) {
+      const thr = sorted[Math.min(count, w0 + size) - 1];
+      const win = [];
+      for (let k = 0; k < nm; k++) { const d = dist[k]; if (d >= 1e-18 && d > below && d <= thr) win.push(k); }
+      win.sort((a, b) => dist[a] - dist[b] || a - b);
+      for (const k of win) {
+        const i = Math.floor(k / hole.length), j = k - i * hole.length;
+        if (bridgeIsValid(merged[i], hole[j], polys, outer, allHoles, 1e-9, tests)) { best = { i, j }; break; }
+      }
+      w0 += win.length; below = thr;
     }
     if (!best) {
       if (waited >= remaining.length) throw new Error('mergeLoopsKeyhole: no valid non-crossing bridge found for a hole loop — the hole likely overlaps another loop');
@@ -236,8 +278,14 @@ function walkLoop(loop, a, b) {
  * its endpoints (the same near-collinear case bridgeIsValid's own tolerance
  * check exists for). Returns null when no such pair exists, so a caller can
  * refuse rather than emit a face it cannot weld.
+ *
+ * `obstacles` are further holes inside `outer` that stay holes of whichever
+ * piece they land in: both bridges must pass clear of them exactly as they
+ * pass clear of `hole` — no crossing, no grazing a vertex, midpoint outside.
  */
-export function splitAnnulusTwoBridges(outer, hole, tol = 1e-9) {
+export function splitAnnulusTwoBridges(outer, hole, tol = 1e-9, obstacles = []) {
+  const polys = [outer, hole, ...obstacles];
+  const holesAll = [hole, ...obstacles];
   const candidates = [];
   for (let i = 0; i < outer.length; i++) {
     for (let j = 0; j < hole.length; j++) {
@@ -245,7 +293,7 @@ export function splitAnnulusTwoBridges(outer, hole, tol = 1e-9) {
       const dx = p[0] - q[0], dy = p[1] - q[1];
       const distSq = dx * dx + dy * dy;
       if (distSq < 1e-18) continue;
-      if (!bridgeIsValid(p, q, [outer, hole], outer, [hole], tol)) continue;
+      if (!bridgeIsValid(p, q, polys, outer, holesAll, tol)) continue;
       candidates.push({ i, j, distSq, p, q });
     }
   }
@@ -471,6 +519,20 @@ export function triangulatePolygon2D(poly) {
     const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
     return !(hasNeg && hasPos);
   };
+  /* An ear no taller than the rounding is not clipped while a taller one is
+     there. A trim edge sampled along a nearly straight line (a ramped band's
+     tangent line on a flat face) carries convex vertices a few millionths of the
+     face's size off the line, and clipped there each is a sliver whose height is
+     below what a Float32 position holds: drawn, it faces either way, and its
+     neighbour across the shared edge reads as folded back 180 degrees. An ear
+     whose apex stands less than THIN_EAR_REL of the polygon's own diagonal off
+     its base is passed over; a scan that finds no other ear takes it, so every
+     polygon this clipped before still clips. */
+  const THIN_EAR_REL = 1e-6;
+  let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
+  for (const p of poly) { if (p[0] < bx0) bx0 = p[0]; if (p[0] > bx1) bx1 = p[0]; if (p[1] < by0) by0 = p[1]; if (p[1] > by1) by1 = p[1]; }
+  const thinH = THIN_EAR_REL * Math.hypot(bx1 - bx0, by1 - by0);
+  let passThin = false;
   const triangles = [];
   let guard = 0;
   while (idx.length > 3 && guard++ < maxIter) {
@@ -482,6 +544,7 @@ export function triangulatePolygon2D(poly) {
       const a = poly[iPrev], b = poly[iCur], c = poly[iNext];
       const cr = cross2(b[0] - a[0], b[1] - a[1], c[0] - b[0], c[1] - b[1]);
       if (cr <= 1e-14) continue; // reflex or degenerate at this vertex — not a valid ear
+      if (!passThin && cr < thinH * Math.hypot(c[0] - a[0], c[1] - a[1])) continue;
       // Trim holes — a keyhole bridge's own duplicated vertex (the same
       // [u,v] position appearing at two different array indices — the bridge is
       // walked out and back) must be skipped here by coordinate, not just by
@@ -508,6 +571,8 @@ export function triangulatePolygon2D(poly) {
       clipped = true;
       break;
     }
+    if (!clipped && !passThin) { passThin = true; continue; }
+    passThin = false;
     if (!clipped) break; // a degenerate input (e.g. collinear) — stop rather than loop forever
   }
   if (idx.length === 3) triangles.push([idx[0], idx[1], idx[2]]);
@@ -756,7 +821,9 @@ function repairTJunctions(triangles, srf, tol = 1e-9) {
   if (!triangles.length) return triangles;
   const q = 1e-9;
   const byU = new Map(), byV = new Map();
-  const add = (m, k, val) => { const a = m.get(k); if (a) a.push(val); else m.set(k, [val]); };
+  // A NaN is never a split value, and left in a list it unsorts it (every
+  // comparison with it is false), which the binary search below cannot survive.
+  const add = (m, k, val) => { if (val !== val) return; const a = m.get(k); if (a) a.push(val); else m.set(k, [val]); };
   for (const tri of triangles) for (const v of tri) {
     add(byU, Math.round(v.uv[0] / q), v.uv[1]);
     add(byV, Math.round(v.uv[1] / q), v.uv[0]);
@@ -787,8 +854,15 @@ function repairTJunctions(triangles, srf, tol = 1e-9) {
       // midpoint, so a long edge carrying several crossings bisects rather
       // than shaving off one sliver at a time.
       const mid = (lo + hi) / 2;
+      // `arr` is sorted and distinct and the open range is symmetric about
+      // `mid`, so only the two values either side of `mid` can answer.
+      let k0 = 0, k1 = arr.length;
+      while (k0 < k1) { const m = (k0 + k1) >> 1; if (arr[m] < mid) k0 = m + 1; else k1 = m; }
       let best = null;
-      for (const x of arr) if (x > lo + tol && x < hi - tol && (best === null || Math.abs(x - mid) < Math.abs(best - mid))) best = x;
+      for (let k = Math.max(0, k0 - 1); k <= Math.min(arr.length - 1, k0); k++) {
+        const x = arr[k];
+        if (x > lo + tol && x < hi - tol && (best === null || Math.abs(x - mid) < Math.abs(best - mid))) best = x;
+      }
       if (best === null) continue;
       const su = axis === 0 ? best : a.uv[0];
       const sv = axis === 0 ? a.uv[1] : best;
@@ -1275,6 +1349,11 @@ export function tessellateTrimmedSurface(srf, loop, uRes, vRes, holes = []) {
     markBoundaryCells(outerLoop, uMin, uMax, vMin, vMax, uRes, vRes, nearEdge, uBreaks, vBreaks);
     for (const h of (holes || [])) markBoundaryCells(h, uMin, uMax, vMin, vMax, uRes, vRes, nearEdge, uBreaks, vBreaks);
   }
+  // A cell away from every boundary is classified by its centre, once per cell;
+  // a fitted trim loop runs to thousands of vertices, so each loop answers
+  // through its binned classifier rather than a walk of every segment.
+  const inOuterCell = outerLoop ? uvLoopClassifier(outerLoop) : null;
+  const inHoleCells = outerLoop ? (holes || []).map((h) => uvLoopClassifier(h)) : [];
   for (let i = 0; i < uRes; i++) {
     const u0 = uBreaks ? uBreaks[i] : uMin + (uMax - uMin) * (i / uRes);
     const u1 = uBreaks ? uBreaks[i + 1] : uMin + (uMax - uMin) * ((i + 1) / uRes);
@@ -1309,8 +1388,8 @@ export function tessellateTrimmedSurface(srf, loop, uRes, vRes, holes = []) {
         // — a single center-point test is conclusive (a cell that isn't
         // near any boundary can't straddle one).
         const cu = (u0 + u1) / 2, cv = (v0 + v1) / 2;
-        const insideOuter = pointInUVPolygon(outerLoop, cu, cv) !== 'outside';
-        const insideAnyHole = holes.some((h) => pointInUVPolygon(h, cu, cv) !== 'outside');
+        const insideOuter = inOuterCell(cu, cv) !== 'outside';
+        const insideAnyHole = inHoleCells.some((c) => c(cu, cv) !== 'outside');
         if (insideOuter && !insideAnyHole) emitQuad(u0, u1, v0, v1);
         continue;
       }

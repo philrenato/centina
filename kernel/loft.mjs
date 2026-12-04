@@ -11,7 +11,7 @@
 // seam, because correspondence by fraction has no single right answer.
 
 import { curvePoint, closestPointOnCurve, reverseCurve } from './curve.mjs';
-import { chordLengthParams, averagingKnotVector, interpAtParams } from './interpolate.mjs';
+import { chordLengthParams, averagingKnotVector, interpAtParams, interpAtParamsMany } from './interpolate.mjs';
 import { surfacePoint } from './surface.mjs';
 import { extractSubCurve } from './knots.mjs';
 
@@ -31,11 +31,15 @@ import { extractSubCurve } from './knots.mjs';
 // smoother and costlier. The samples are baked into the control net, since
 // an arbitrary curve has no exact analytic profile to reuse the way
 // Revolve reuses profile.degree/knots.
-export function loft(sectionCurves, uSampleCount = 24, degU = 3, degV = 3) {
+export function loft(sectionCurves, uSampleCount = 24, degU = 3, degV = 3, opts = {}) {
   if (!Array.isArray(sectionCurves) || sectionCurves.length < 2) throw new Error('loft: expected an array of at least two section curves');
   const n = sectionCurves.length;
   if (n < 2) throw new Error('loft needs at least 2 section curves');
   const dV = Math.min(degV, n - 1);
+  // `opts.sampled`: always sample (a Gordon surface sums lofts that must share
+  // the sampled parametrization)
+  const exact = opts.sampled ? null : loftCompatibleExact(sectionCurves, dV);
+  if (exact) return exact;
   const dU = Math.min(degU, uSampleCount - 1);
 
   // grid[i][j] = a sample point on section j, at the same relative
@@ -84,6 +88,41 @@ export function loft(sectionCurves, uSampleCount = 24, degU = 3, degV = 3) {
   const ctrlNet = R.map((row) => interpAtParams(row, dV, vbar, knotsV));
 
   return { degU: dU, knotsU, degV: dV, knotsV, ctrlNet };
+}
+
+// Compatible sections are lofted through their own control points. When every
+// section is non-rational, of one degree (2 or more) and one knot vector
+// relative to its own domain, the sections already share a basis along U, so
+// interpolating their corresponding control points across V gives a surface
+// whose isocurve at each section's parameter IS that section, exactly: no
+// sampling, so a long wavy section keeps every wave (sampled at 24 points it
+// came back millimetres off). V is parametrized as the sampled path does it,
+// by the chord lengths between corresponding points (here control points),
+// averaged. Polylines (degree 1) keep the sampled, smoothed loft: the sharp
+// one is Ruled Loft. Returns null when the sections are not compatible.
+function loftCompatibleExact(sectionCurves, dV) {
+  const c0 = sectionCurves[0];
+  if (!(c0.degree >= 2)) return null;
+  const norm = (c) => { const a = c.knots[0], b = c.knots[c.knots.length - 1], w = b - a; return w > 0 ? c.knots.map((k) => (k - a) / w) : null; };
+  const k0 = norm(c0);
+  if (!k0) return null;
+  for (const c of sectionCurves) {
+    if (c.degree !== c0.degree || c.ctrlPts.length !== c0.ctrlPts.length || c.knots.length !== c0.knots.length) return null;
+    if (c.ctrlPts.some((q) => q.length > 3 && q[3] !== 1)) return null;
+    const k = norm(c);
+    if (!k || k.some((v, i) => Math.abs(v - k0[i]) > 1e-12)) return null;
+  }
+  const n = sectionCurves.length, m = c0.ctrlPts.length;
+  const vbarSum = new Array(n).fill(0);
+  for (let i = 0; i < m; i++) {
+    const v = chordLengthParams(sectionCurves.map((c) => [c.ctrlPts[i][0], c.ctrlPts[i][1], c.ctrlPts[i][2], 1]));
+    for (let j = 0; j < n; j++) vbarSum[j] += v[j];
+  }
+  const vbar = vbarSum.map((s) => s / m);
+  const knotsV = averagingKnotVector(vbar, dV);
+  const rows = Array.from({ length: m }, (_, i) => sectionCurves.map((c) => [c.ctrlPts[i][0], c.ctrlPts[i][1], c.ctrlPts[i][2], 1]));
+  const ctrlNet = interpAtParamsMany(rows, dV, vbar, knotsV);
+  return { degU: c0.degree, knotsU: k0, degV: dV, knotsV, ctrlNet };
 }
 
 // Ruled loft. loft() rounds over every sharp corner, because a smooth
@@ -328,8 +367,8 @@ export function gordonNetworkSurface(rails, profiles, opts = {}) {
   const degU = opts.degU ?? 3, degV = opts.degV ?? 3;
   const interiorSamplesPerSpan = opts.interiorSamplesPerSpan ?? NETWORK_INTERIOR_SAMPLES_PER_SPAN;
 
-  const Lu_srf = loft(rails, uSampleCount, degU, degV);
-  const Lv_srf = loft(profiles, vSampleCount, degU, degV);
+  const Lu_srf = loft(rails, uSampleCount, degU, degV, { sampled: true });
+  const Lv_srf = loft(profiles, vSampleCount, degU, degV, { sampled: true });
 
   // Rail stations — order-based, matching loft()'s own V-direction
   // convention (no independent curve to search against).

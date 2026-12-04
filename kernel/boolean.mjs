@@ -111,7 +111,7 @@ export function booleanSolids(solidA, solidB, curves, operation, opts = {}) {
 
   const sewn = sewFragments(kept, opts);
   return sewn.ok
-    ? { ok: true, solid: sewn.solid, fragments: kept, stats: sewn.stats, verdict: sewn.verdict, worstSharedGap: sewn.worstSharedGap, keptCount: kept.length, triplePoints: shared.inserted, seamPoints: seamShared.inserted, faceReports }
+    ? { ok: true, solid: sewn.solid, fragments: kept, loopOwner: sewn.loopOwner ?? null, stats: sewn.stats, verdict: sewn.verdict, worstSharedGap: sewn.worstSharedGap, keptCount: kept.length, triplePoints: shared.inserted, seamPoints: seamShared.inserted, faceReports }
     : { ok: false, reason: `the kept fragments do not sew into a closed solid — ${sewn.verdict}`, verdict: sewn.verdict, stats: sewn.stats ?? null, worstSharedGap: sewn.worstSharedGap, nakedEdgePoints: sewn.nakedEdgePoints ?? null, nonManifoldEdgePoints: sewn.nonManifoldEdgePoints ?? null, nonManifoldEdgeUses: sewn.nonManifoldEdgeUses ?? null, fragments: kept, keptCount: kept.length, triplePoints: shared.inserted, seamPoints: seamShared.inserted, faceReports };
 }
 

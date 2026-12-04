@@ -88,11 +88,20 @@ export function twistPoint(p, center, axisDir, span, totalAngleRad) {
 // component by one fixed factor) — Taper stretches the perpendicular
 // component by a factor that changes per point. Approximate, same reason
 // as Twist.
-export function taperPoint(p, center, axisDir, span, endFactor) {
+//
+// `flatDir` (optional, unit, perpendicular to axisDir) makes it a FLAT taper:
+// only the component along flatDir is scaled and the third direction is
+// carried unchanged, so a plate narrows in one direction and keeps its
+// thickness. Omitted, both perpendicular directions scale together.
+export function taperPoint(p, center, axisDir, span, endFactor, flatDir = null) {
   const rel = sub(p, center);
   const axisComp = dot(rel, axisDir);
   const perp = sub(rel, scale(axisDir, axisComp));
   const factor = 1 + (endFactor - 1) * (axisComp / span);
+  if (flatDir) {
+    const along = dot(perp, flatDir);
+    return add(add(center, scale(axisDir, axisComp)), add(sub(perp, scale(flatDir, along)), scale(flatDir, along * factor)));
+  }
   return add(add(center, scale(axisDir, axisComp)), scale(perp, factor));
 }
 
@@ -191,7 +200,7 @@ export function transformPoint(type, frame, value, p) {
   if (type === 'rotate') return rotatePoint(p, frame.center, frame.axisDir, value);
   if (type === 'scale') return scalePoint(p, frame.center, frame.axisDir, value);
   if (type === 'shear') return shearPoint(p, frame.center, frame.axisDir, frame.planeNormal, value);
-  if (type === 'taper') return taperPoint(p, frame.center, frame.axisDir, frame.span, value);
+  if (type === 'taper') return taperPoint(p, frame.center, frame.axisDir, frame.span, value, frame.flatDir || null);
   if (type === 'twist') return twistPoint(p, frame.center, frame.axisDir, frame.span, value);
   if (type === 'bend') return bendPoint(p, frame.center, frame.axisDir, frame.span, frame.planeNormal, value);
   if (type === 'charybdis') return charybdisPoint(p, frame.center, frame.axisDir, frame.innerRadius, frame.outerRadius, value, frame.falloff);
