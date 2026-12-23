@@ -7,7 +7,7 @@
 // `toHomogeneous` does that conversion once, so basis.mjs stays a pure,
 // P&T-faithful module untouched by the rational/weight bookkeeping.
 
-import { findSpan, basisFuns, dersBasisFuns } from './basis.mjs';
+import { findSpan, basisFunsInto, dersBasisFuns } from './basis.mjs';
 import { normalize, sub, scale, length, dot } from './vec3.mjs';
 import { joinCurvesC0 } from './knots.mjs';
 
@@ -16,6 +16,10 @@ export function toHomogeneous(ctrlPts) {
 }
 
 function lastIndex(crv) { return crv.ctrlPts.length - 1; }
+
+// The basis row of the curve point being evaluated; nothing keeps it.
+let curveBasis = new Float64Array(8);
+function curveRow(p) { if (curveBasis.length <= p) curveBasis = new Float64Array(p + 1); return curveBasis; }
 
 // Homogeneous point on the curve (CurvePoint, A3.1, generalized to 4D Pw).
 export function curvePointHomogeneous(crv, u) {
@@ -33,16 +37,14 @@ export function curvePointHomogeneous(crv, u) {
     throw new Error(`curvePoint: u = ${u} is outside the curve's domain [${uMin}, ${uMax}] — a NURBS curve is not defined there, and evaluating anyway returns a plausible-looking point that means nothing`);
   }
   const { degree: p, knots: U } = crv;
-  const Pw = toHomogeneous(crv.ctrlPts);
-  const n = lastIndex(crv);
-  const span = findSpan(n, p, u, U);
-  const N = basisFuns(span, u, p, U);
-  const Cw = [0, 0, 0, 0];
+  const span = findSpan(lastIndex(crv), p, u, U);
+  const N = basisFunsInto(span, u, p, U, curveRow(p));
+  let x = 0, y = 0, z = 0, w = 0;
   for (let i = 0; i <= p; i++) {
-    const cp = Pw[span - p + i];
-    for (let k = 0; k < 4; k++) Cw[k] += N[i] * cp[k];
+    const cp = crv.ctrlPts[span - p + i], n = N[i], cw = cp[3];
+    x += n * (cp[0] * cw); y += n * (cp[1] * cw); z += n * (cp[2] * cw); w += n * cw;
   }
-  return Cw;
+  return [x, y, z, w];
 }
 
 /* Structural check of a curve, placed where everything passes through.
@@ -79,16 +81,16 @@ export function curvePoint(crv, u) {
 // algorithm applies unchanged).
 export function curveDerivsHomogeneous(crv, u, d) {
   const { degree: p, knots: U } = crv;
-  const Pw = toHomogeneous(crv.ctrlPts);
   const n = lastIndex(crv);
   const du = Math.min(d, p);
   const CK = Array.from({ length: d + 1 }, () => [0, 0, 0, 0]);
   const span = findSpan(n, p, u, U);
   const ders = dersBasisFuns(span, u, p, du, U);
-  for (let k = 0; k <= du; k++) {
-    for (let j = 0; j <= p; j++) {
-      const cp = Pw[span - p + j];
-      for (let c = 0; c < 4; c++) CK[k][c] += ders[k][j] * cp[c];
+  for (let j = 0; j <= p; j++) { // only the span's own points are weighted
+    const cp = crv.ctrlPts[span - p + j], w = cp[3], x = cp[0] * w, y = cp[1] * w, z = cp[2] * w;
+    for (let k = 0; k <= du; k++) {
+      const d = ders[k][j], C = CK[k];
+      C[0] += d * x; C[1] += d * y; C[2] += d * z; C[3] += d * w;
     }
   }
   return CK; // derivatives beyond du are correctly zero (degree-limited)

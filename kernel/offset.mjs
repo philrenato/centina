@@ -462,8 +462,10 @@ function shellOrientOutward(pts, faces) {
   });
   let naked = 0, nonManifold = 0;
   for (const [, list] of uses) { if (list.length === 1) naked++; else if (list.length > 2) nonManifold++; }
-  if (nonManifold) return { ok: false, reason: 'non-manifold', nonManifold };
-  if (naked) return { ok: false, reason: 'open', naked };
+  // The edges the refusal counts, each as its two ends.
+  const edgesWhere = (bad) => [...uses.values()].filter((list) => bad(list.length)).map((list) => [pts[list[0].a], pts[list[0].b]]);
+  if (nonManifold) return { ok: false, reason: 'non-manifold', nonManifold, edges: edgesWhere((n) => n > 2) };
+  if (naked) return { ok: false, reason: 'open', naked, edges: edgesWhere((n) => n === 1) };
   const flip = new Array(faces.length).fill(null);
   const comps = [];
   for (let seed = 0; seed < faces.length; seed++) {
@@ -707,15 +709,15 @@ export function shellSolid(panels, removedIndices, distance) {
     const bowNote = flattest != null
       ? ` The flattest of them bows at most ${flattest.toFixed(3)}mm off its own plane; a face that is near-flat can be rebuilt as a plane and shelled.`
       : '';
-    throw new Error(`shellSolid: ${dec.curved.length} of ${sourceCount} face${sourceCount === 1 ? '' : 's'} ${dec.curved.length === 1 ? 'is' : 'are'} CURVED (face${dec.curved.length === 1 ? '' : 's'} ${dec.curved.join(', ')}). An exact shell offsets each face's own PLANE and meets its neighbors at the intersection; a curved wall meeting a flat cap needs a real junction blend this kernel does not have yet. Refused rather than shipping a shell that is not a valid solid.${bowNote}`);
+    throw Object.assign(new Error(`shellSolid: ${dec.curved.length} of ${sourceCount} face${sourceCount === 1 ? '' : 's'} ${dec.curved.length === 1 ? 'is' : 'are'} CURVED (face${dec.curved.length === 1 ? '' : 's'} ${dec.curved.join(', ')}). An exact shell offsets each face's own PLANE and meets its neighbors at the intersection; a curved wall meeting a flat cap needs a real junction blend this kernel does not have yet. Refused rather than shipping a shell that is not a valid solid.${bowNote}`), { faces: dec.curved });
   }
   if (!dec.quads.length) throw new Error('shellSolid: no face of this solid has any area to shell');
 
   const welded = shellWeld(dec.quads);
   const oriented = shellOrientOutward(welded.pts, welded.faces);
   if (!oriented.ok) {
-    if (oriented.reason === 'open') throw new Error(`shellSolid: this is not a closed solid — ${oriented.naked} edge${oriented.naked === 1 ? '' : 's'} border only one face, so there is no inside to hollow.`);
-    if (oriented.reason === 'non-manifold') throw new Error(`shellSolid: ${oriented.nonManifold} edge${oriented.nonManifold === 1 ? '' : 's'} border more than two faces — this is not a manifold solid and has no single wall to build.`);
+    if (oriented.reason === 'open') throw Object.assign(new Error(`shellSolid: this is not a closed solid — ${oriented.naked} edge${oriented.naked === 1 ? '' : 's'} border only one face, so there is no inside to hollow.`), { edges: oriented.edges });
+    if (oriented.reason === 'non-manifold') throw Object.assign(new Error(`shellSolid: ${oriented.nonManifold} edge${oriented.nonManifold === 1 ? '' : 's'} border more than two faces — this is not a manifold solid and has no single wall to build.`), { edges: oriented.edges });
     throw new Error('shellSolid: this solid cannot be consistently oriented, so "inward" is not defined for it.');
   }
   const loops = oriented.loops;

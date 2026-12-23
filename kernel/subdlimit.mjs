@@ -402,45 +402,184 @@ export function semiSharpHybridLimitPosition(cage, vIdx) {
 // One function says whether a face qualifies; the other reads its 16 points
 // out in the order bicubicRegularPatchSurface expects.
 //
-// What "regular" has to mean: the limit surface over a face is a uniform
-// bicubic B-spline patch on its 16-point neighborhood only when nothing in
-// that neighborhood perturbs the smooth rules. So each of the face's four
-// corners must be interior (a boundary edge is pinned to full sharpness by
-// edgeSharpness, so the smooth rules never apply there), of valence exactly 4,
-// and its one-ring must be all quads (a triangle or n-gon in the ring leaves
-// no 4x4 grid to read). Creases are checked across the whole 3x3 face block,
-// not just the center face's edges: a crease on the block's outer boundary
-// still changes the subdivision the block's points converge under.
+// What "regular" has to mean: the limit surface over a face is one uniform
+// bicubic B-spline patch. Refining a face reads its own four corners, the
+// edges that leave those corners and the faces round them, and nothing
+// further out, so that is the whole neighborhood the test covers. A crease on
+// an outer edge of the 3x3 block touches no point the face's children are
+// built from, and does not disqualify it.
 //
-// The classifier is conservative on purpose. A face wrongly called irregular
-// costs one extra isolation step, which shrinks the region geometrically
-// anyway; a face wrongly called regular emits a patch that is not the surface.
+// A rim or a full crease cuts the surface: the refinement rules on one side
+// of it read the crease line and that side's points only. On a straight run
+// the crease rule (A + 6P + B)/8 and the midpoint rule are the uniform cubic
+// rules of a net whose missing row is the inner row mirrored through the
+// line, outside = 2 * edge - inside, and one refinement carries a mirrored
+// row to a mirrored row. Where both sides of a corner are cut and the corner
+// itself is held still, both rows are mirrored. So each corner of a regular
+// face is one of three:
+//   smooth   valence 4, four quads, no sharp edge;
+//   line     one side of the face cut: exactly two sharp edges at the vertex,
+//            both permanent, with exactly two quads between them on this side;
+//   held     both sides cut and the vertex fixed: three or more permanent
+//            sharp edges, or a permanently marked corner.
+// A corner with both sides cut and only those two sharp edges is rounded: the
+// crease rule smooths the line through it. Its refinement matrix carries a
+// repeated eigenvalue 1/4 with a single eigenvector, so the limit surface
+// there holds a logarithmic term and no finite set of polynomial patches is
+// it. Isolation shrinks it and a cap closes it.
 function faceAcrossEdge(ctx, faceIdx, v0, v1) {
   const e = ctx.edgeMap.get(edgeKey(v0, v1));
   if (!e || e.faces.length !== 2) return -1; // boundary, or non-manifold
   return e.faces[0] === faceIdx ? e.faces[1] : e.faces[0];
 }
 
+// Permanent: a rim, a non-manifold edge, or a stored weight the refinement
+// cannot spend. A weight w stays fully sharp for w levels and the surface then
+// differs from the permanent crease by about 2^-w of a face, which at 50 is
+// below double precision. A marked corner stops being marked when its weight
+// falls to MARKED_CORNER_FLOOR, so it needs that many levels above the floor.
+const FULL_CREASE_WEIGHT = 50;
+const MARKED_CORNER_FLOOR = 100; // subd.mjs's MARKED_CORNER_WEIGHT_FLOOR
+
+// 0 smooth, 1 permanently sharp, 2 semi-sharp (it decays).
+function edgeKind(cage, e) {
+  if (e.faces.length !== 2) return 1;
+  const w = creaseWeight(cage, e.v0, e.v1);
+  return !(w > 0) ? 0 : w >= FULL_CREASE_WEIGHT ? 1 : 2;
+}
+
+// A single-face rim corner whose two stored weights mark it as held
+// (computeVertexPoint's marked-corner rule): 0 no, 1 for good, 2 until the
+// weight decays to the floor.
+function markedCornerKind(cage, ctx, v) {
+  const es = ctx.vertexEdges[v];
+  if (es.length !== 2 || es[0].faces.length !== 1 || es[1].faces.length !== 1) return 0;
+  const w = Math.min(creaseWeight(cage, es[0].v0, es[0].v1), creaseWeight(cage, es[1].v0, es[1].v1));
+  return !(w > MARKED_CORNER_FLOOR) ? 0 : w >= MARKED_CORNER_FLOOR + FULL_CREASE_WEIGHT ? 1 : 2;
+}
+
+// The limit position of any vertex: smooth, on a rim or crease, a corner, the
+// open end of a crease, or semi-sharp in any mix.
+//
+// Closed forms where the rule at the vertex is fixed:
+//   smooth             the mask above;
+//   two sharp edges    (A + 4P + B)/6, the uniform cubic curve's own limit;
+//   three or more, or marked   the vertex itself.
+// Otherwise the vertex's one-ring is refined in place until a closed form
+// applies. The ring is closed under refinement: every new spoke, face and
+// center value reads the old ring only. The open end of a full crease never
+// reaches a closed form; its ring halves every step, so RING_STEPS of them
+// leave nothing of it above double precision.
+const RING_STEPS = 64;
+export function limitPositionAt(cage, vIdx, ctx = buildTopology(cage)) {
+  const edges = ctx.vertexEdges[vIdx];
+  if (!edges.length) return cage.vertices[vIdx].slice();
+  const kinds = edges.map((e) => edgeKind(cage, e));
+  if (kinds.every((k) => k === 0)) return vertexLimitPosition(cage, vIdx, ctx);
+  const marked = markedCornerKind(cage, ctx, vIdx);
+  let P = cage.vertices[vIdx].slice();
+  const otherOf = (e) => (e.v0 === vIdx ? e.v1 : e.v0);
+  const slot = new Map(edges.map((e, i) => [otherOf(e), i]));
+  let Q = edges.map((e) => cage.vertices[otherOf(e)]);
+  const permanent = edges.map((e) => e.faces.length !== 2);
+  let W = edges.map((e, i) => (permanent[i] ? Infinity : kinds[i] === 1 ? Infinity : creaseWeight(cage, e.v0, e.v1)));
+  let mark = marked === 1 ? Infinity
+    : marked === 2 ? Math.min(...edges.map((e) => creaseWeight(cage, e.v0, e.v1))) : 0;
+  const ringFaces = ctx.vertexFaces[vIdx];
+  const faceSlot = new Map(ringFaces.map((fi, i) => [fi, i]));
+  const spokesOf = ringFaces.map((fi) => {
+    const f = cage.faces[fi], k = f.indexOf(vIdx);
+    return [slot.get(f[(k + 1) % f.length]), slot.get(f[(k + f.length - 1) % f.length])];
+  });
+  const facesOf = edges.map((e) => e.faces.map((fi) => faceSlot.get(fi)));
+  let C = ringFaces.map((fi) => ctx.faceCentroids[fi]); // this step's face points
+  const n = edges.length;
+  const sum = (list) => list.reduce((acc, p) => add(acc, p), [0, 0, 0]);
+  for (let step = 0; step < RING_STEPS; step++) {
+    const sharp = [];
+    for (let i = 0; i < n; i++) if (W[i] > 0) sharp.push(i);
+    const settled = sharp.every((i) => W[i] === Infinity) && (mark === Infinity || !(mark > MARKED_CORNER_FLOOR));
+    if (settled && sharp.length !== 1) {
+      if (!sharp.length) {
+        const R = scale(sum(Q.map((q) => scale(add(P, q), 0.5))), 1 / n);
+        return vertexLimitMaskFromRF(P, R, scale(sum(C), 1 / C.length), n);
+      }
+      if (sharp.length > 2 || mark === Infinity) return P;
+      return scale(add(add(Q[sharp[0]], Q[sharp[1]]), scale(P, 4)), 1 / 6);
+    }
+    const s = W.map((w) => Math.min(1, Math.max(0, w)));
+    const mid = Q.map((q) => scale(add(P, q), 0.5));
+    const smoothP = scale(add(add(scale(sum(C), 1 / C.length), scale(sum(mid), 2 / n)), scale(P, n - 3)), 1 / n);
+    let nextP = smoothP;
+    if (sharp.length >= 2) {
+      const [a, b] = sharp;
+      const line = sharp.length === 2 && !(mark > MARKED_CORNER_FLOOR);
+      const held = line ? scale(add(add(Q[a], Q[b]), scale(P, 6)), 1 / 8) : P;
+      const t = sharp.length === 2 ? (s[a] + s[b]) / 2 : Math.max(...sharp.map((i) => s[i]));
+      nextP = t >= 1 ? held : add(scale(smoothP, 1 - t), scale(held, t));
+    }
+    const nextQ = Q.map((q, i) => {
+      if (s[i] >= 1) return mid[i];
+      const smoothQ = scale(add(add(P, q), sum(facesOf[i].map((j) => C[j]))), 1 / (2 + facesOf[i].length));
+      return s[i] > 0 ? add(scale(smoothQ, 1 - s[i]), scale(mid[i], s[i])) : smoothQ;
+    });
+    const corner = C;
+    P = nextP; Q = nextQ;
+    C = corner.map((c, j) => scale(add(add(P, c), add(Q[spokesOf[j][0]], Q[spokesOf[j][1]])), 0.25));
+    W = W.map((w) => Math.max(0, w - 1));
+    mark = Math.max(0, mark - 1);
+  }
+  return P;
+}
+
+// The face's own edges and corners as the header above classes them:
+// { kinds: edgeKind of face[k]->face[k+1], corners: regular or not, at face[k] }.
+function faceShape(cage, faceIdx, ctx) {
+  const face = cage.faces[faceIdx];
+  const own = face.map((v, k) => ctx.edgeMap.get(edgeKey(v, face[(k + 1) % face.length])));
+  const kinds = own.map((e) => edgeKind(cage, e));
+  const corners = face.map((v, k) => {
+    const prev = kinds[(k + face.length - 1) % face.length], next = kinds[k];
+    if (prev === 2 || next === 2) return false;
+    const edges = ctx.vertexEdges[v];
+    let lines = 0, soft = 0;
+    for (const e of edges) { const q = edgeKind(cage, e); if (q === 1) lines++; else if (q === 2) soft++; }
+    if (!prev && !next) {
+      return edges.length === 4 && ctx.vertexFaces[v].length === 4 && !lines && !soft
+        && ctx.vertexFaces[v].every((fi) => cage.faces[fi].length === 4);
+    }
+    if (prev && next) return lines >= 3 || markedCornerKind(cage, ctx, v) === 1;
+    if (lines !== 2 || soft) return false;
+    const open = own[prev ? k : (k + face.length - 1) % face.length];
+    const across = open.faces[0] === faceIdx ? open.faces[1] : open.faces[0];
+    const f = cage.faces[across];
+    if (across === faceIdx || f.length !== 4) return false;
+    const c = f.indexOf(v), o = open.v0 === v ? open.v1 : open.v0;
+    const far = f[(c + 1) % 4] === o ? f[(c + 3) % 4] : f[(c + 1) % 4];
+    return edgeKind(cage, ctx.edgeMap.get(edgeKey(v, far))) === 1;
+  });
+  return { kinds, corners };
+}
+
+// The faces the stencil of a regular face reads, without the mirrored ones.
+// A ring that folds back on itself repeats a face, and is not one patch.
+function ringIsDistinct(cage, faceIdx, ctx, kinds) {
+  const face = cage.faces[faceIdx];
+  const block = new Set([faceIdx]);
+  let expected = 1;
+  for (let k = 0; k < 4; k++) {
+    if (kinds[k]) continue;
+    block.add(faceAcrossEdge(ctx, faceIdx, face[k], face[(k + 1) % 4])); expected++;
+    if (!kinds[(k + 3) % 4]) { for (const fi of ctx.vertexFaces[face[k]]) block.add(fi); expected++; }
+  }
+  return block.size === expected;
+}
+
 export function isRegularFace(cage, faceIdx, ctx = buildTopology(cage)) {
   const face = cage.faces[faceIdx];
   if (!face || face.length !== 4) return false;
-  const block = new Set();
-  for (const v of face) {
-    const edges = ctx.vertexEdges[v];
-    const faces = ctx.vertexFaces[v];
-    if (edges.length !== 4 || faces.length !== 4) return false; // valence, and (with the interior test below) a complete quad ring
-    for (const e of edges) if (e.faces.length !== 2) return false; // boundary or non-manifold vertex
-    for (const fi of faces) block.add(fi);
-  }
-  if (block.size !== 9) return false; // a complete 3x3 block; anything else means the ring folds back on itself
-  for (const fi of block) {
-    const f = cage.faces[fi];
-    if (f.length !== 4) return false;
-    for (let c = 0; c < f.length; c++) {
-      if (creaseWeight(cage, f[c], f[(c + 1) % f.length]) > 0) return false;
-    }
-  }
-  return true;
+  const shape = faceShape(cage, faceIdx, ctx);
+  return shape.corners.every(Boolean) && ringIsDistinct(cage, faceIdx, ctx, shape.kinds);
 }
 
 // The 16 points, in bicubicRegularPatchSurface's own grid[i][j] order
@@ -452,21 +591,30 @@ export function isRegularFace(cage, faceIdx, ctx = buildTopology(cage)) {
 // ring: an edge-neighbor face contributes the two points just outside
 // that edge, and the one remaining face at each corner (the diagonal one,
 // sharing only that single vertex with the center face) contributes the
-// single far corner point.
+// single far corner point. Across a rim or a full crease the row is the
+// mirrored one instead.
 export function regularFaceStencil(cage, faceIdx, ctx = buildTopology(cage)) {
   if (!isRegularFace(cage, faceIdx, ctx)) {
     throw new Error(`regularFaceStencil: face ${faceIdx} is not regular — classify with isRegularFace before calling`);
   }
   const face = cage.faces[faceIdx];
+  const { kinds } = faceShape(cage, faceIdx, ctx);
   const grid = [[null, null, null, null], [null, null, null, null], [null, null, null, null], [null, null, null, null]];
   const P = (i, j, vIdx) => { grid[i][j] = cage.vertices[vIdx]; };
+  const mirrored = (edge, inside) => [2 * edge[0] - inside[0], 2 * edge[1] - inside[1], 2 * edge[2] - inside[2]];
   const [a, b, c, d] = face;
   P(1, 1, a); P(2, 1, b); P(2, 2, c); P(1, 2, d);
 
   // The neighbor across an edge, read so that each of its two off-edge
   // vertices lands beside the corner it actually adjoins — never assumed
-  // from winding, always found by walking that face's own loop.
-  const acrossEdge = (p, q, slotP, slotQ) => {
+  // from winding, always found by walking that face's own loop. `inP` and
+  // `inQ` are the slots on the inner side, which a cut edge mirrors.
+  const acrossEdge = (cut, p, q, slotP, slotQ, inP, inQ) => {
+    if (cut) {
+      grid[slotP[0]][slotP[1]] = mirrored(cage.vertices[p], grid[inP[0]][inP[1]]);
+      grid[slotQ[0]][slotQ[1]] = mirrored(cage.vertices[q], grid[inQ[0]][inQ[1]]);
+      return -1;
+    }
     const nf = faceAcrossEdge(ctx, faceIdx, p, q);
     const f = cage.faces[nf];
     const kp = f.indexOf(p);
@@ -479,27 +627,30 @@ export function regularFaceStencil(cage, faceIdx, ctx = buildTopology(cage)) {
     grid[slotQ[0]][slotQ[1]] = cage.vertices[outerQ];
     return nf;
   };
-  const nAB = acrossEdge(a, b, [1, 0], [2, 0]); // the low-V edge
-  const nBC = acrossEdge(b, c, [3, 1], [3, 2]); // the high-U edge
-  const nCD = acrossEdge(c, d, [2, 3], [1, 3]); // the high-V edge
-  const nDA = acrossEdge(d, a, [0, 2], [0, 1]); // the low-U edge
+  const nAB = acrossEdge(kinds[0], a, b, [1, 0], [2, 0], [1, 2], [2, 2]); // the low-V edge
+  const nBC = acrossEdge(kinds[1], b, c, [3, 1], [3, 2], [1, 1], [1, 2]); // the high-U edge
+  const nCD = acrossEdge(kinds[2], c, d, [2, 3], [1, 3], [2, 1], [1, 1]); // the high-V edge
+  const nDA = acrossEdge(kinds[3], d, a, [0, 2], [0, 1], [2, 2], [2, 1]); // the low-U edge
 
   // The diagonal face at a corner is the one incident face that is
   // neither the center face nor either of that corner's two edge
-  // neighbors — guaranteed to exist and be unique by the valence-4,
-  // 9-face-block conditions isRegularFace already enforced. Its far
-  // corner is the vertex opposite the shared one, i.e. two steps around
-  // that quad.
-  const diagonalAt = (v, nA, nB, slot) => {
+  // neighbors — guaranteed to exist and be unique at a smooth regular
+  // corner. Its far corner is the vertex opposite the shared one, i.e. two
+  // steps around that quad. At a cut corner the slot is the mirror image,
+  // through the cut line, of the point already standing inside it.
+  const diagonalAt = (v, cutV, cutU, nA, nB, i, j) => {
+    const i1 = i ? 2 : 1, i2 = i ? 1 : 2, j1 = j ? 2 : 1, j2 = j ? 1 : 2;
+    if (cutV) { grid[i][j] = mirrored(grid[i][j1], grid[i][j2]); return; }
+    if (cutU) { grid[i][j] = mirrored(grid[i1][j], grid[i2][j]); return; }
     const others = ctx.vertexFaces[v].filter((fi) => fi !== faceIdx && fi !== nA && fi !== nB);
     if (others.length !== 1) throw new Error(`regularFaceStencil: corner ${v} of face ${faceIdx} has no unique diagonal face`);
     const f = cage.faces[others[0]];
-    grid[slot[0]][slot[1]] = cage.vertices[f[(f.indexOf(v) + 2) % 4]];
+    grid[i][j] = cage.vertices[f[(f.indexOf(v) + 2) % 4]];
   };
-  diagonalAt(a, nAB, nDA, [0, 0]);
-  diagonalAt(b, nAB, nBC, [3, 0]);
-  diagonalAt(c, nBC, nCD, [3, 3]);
-  diagonalAt(d, nCD, nDA, [0, 3]);
+  diagonalAt(a, kinds[0], kinds[3], nAB, nDA, 0, 0);
+  diagonalAt(b, kinds[0], kinds[1], nAB, nBC, 3, 0);
+  diagonalAt(c, kinds[2], kinds[1], nBC, nCD, 3, 3);
+  diagonalAt(d, kinds[2], kinds[3], nCD, nDA, 0, 3);
 
   for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
     if (!grid[i][j]) throw new Error(`regularFaceStencil: stencil slot (${i},${j}) never filled for face ${faceIdx}`);
@@ -551,13 +702,24 @@ export function regularFaceToPatch(cage, faceIdx, ctx = buildTopology(cage)) {
 // and the pre-flight estimate counts one. The estimate shares the loop so it
 // cannot drift from the conversion it predicts.
 //
-// `onRegular(cage, faceIdx, ctx, level)` is called once per face that
-// converged, and whatever it returns is stored in the level's own emitted map
+// `onRegular(cage, faceIdx, ctx, level, place)` is called once per face that
+// converged (`place` is where it sits on the cage it came from: placedPoint),
+// and whatever it returns is stored in the level's own emitted map
 // for the cap builder. Returns the final refined cage, the regions still live
 // on it, that last level's emitted map, and the level reached.
 function isolateRegularFaces(cage, maxIsolation, onRegular, localShare = ISOLATION_LOCAL_SHARE) {
-  let current = { vertices: cage.vertices.map((v) => v.slice()), faces: cage.faces.map((f) => f.slice()), creases: { ...(cage.creases || {}) } };
+  // A weight that counts as permanent is made so: it loses 1 per level, and a
+  // crease must not change class part way through the isolation.
+  const startCtx = buildTopology(cage);
+  const creases = {};
+  for (const [key, w] of Object.entries(cage.creases || {})) {
+    const e = startCtx.edgeMap.get(key);
+    const inside = !!e && e.faces.length === 2;
+    creases[key] = w >= (inside ? FULL_CREASE_WEIGHT : MARKED_CORNER_FLOOR + FULL_CREASE_WEIGHT) ? Infinity : w;
+  }
+  let current = { vertices: cage.vertices.map((v) => v.slice()), faces: cage.faces.map((f) => f.slice()), creases };
   let live = current.faces.map((_, fi) => fi);
+  let places = current.faces.map((f, fi) => ({ face: fi, child: -1, uv: f.length === 4 ? UNIT_SQUARE : null }));
   let level = 0;
   // The final level's own emitted patches, by face index — the cap builder
   // reads its boundary rows straight out of these, so a cap and its
@@ -567,13 +729,14 @@ function isolateRegularFaces(cage, maxIsolation, onRegular, localShare = ISOLATI
 
   for (;;) {
     const ctx = buildTopology(current);
-    const stillLive = [];
+    const stillLive = [], stillPlaces = [];
     emittedAtLevel = new Map();
-    for (const fi of live) {
-      if (isRegularFace(current, fi, ctx)) emittedAtLevel.set(fi, onRegular(current, fi, ctx, level));
-      else stillLive.push(fi);
-    }
+    live.forEach((fi, i) => {
+      if (isRegularFace(current, fi, ctx)) emittedAtLevel.set(fi, onRegular(current, fi, ctx, level, places[i]));
+      else { stillLive.push(fi); stillPlaces.push(places[i]); }
+    });
     live = stillLive;
+    places = stillPlaces;
     if (!live.length || level >= maxIsolation) { current = { ...current, __ctx: undefined }; break; }
 
     // Isolation is local, so the refinement is too. Every face still live
@@ -611,11 +774,12 @@ function isolateRegularFaces(cage, maxIsolation, onRegular, localShare = ISOLATI
     const childBase = new Array(current.faces.length);
     let running = 0;
     current.faces.forEach((f, fi) => { childBase[fi] = running; running += f.length; });
-    const nextLive = [];
-    for (const fi of live) {
+    const nextLive = [], nextPlaces = [];
+    live.forEach((fi, i) => {
       const n = current.faces[fi].length;
-      for (let c = 0; c < n; c++) nextLive.push(childBase[fi] + c);
-    }
+      for (let c = 0; c < n; c++) { nextLive.push(childBase[fi] + c); nextPlaces.push(childPlace(places[i], c)); }
+    });
+    places = nextPlaces;
     current = subdivideCatmullClark(current);
     live = nextLive;
     level++;
@@ -623,19 +787,247 @@ function isolateRegularFaces(cage, maxIsolation, onRegular, localShare = ISOLATI
   return { current, live, emittedAtLevel, level };
 }
 
+// Where an isolated face sits on the cage it came from. A quad cage face is
+// its own unit square, corners (0,0) (1,0) (1,1) (0,1) along its loop. A face
+// with any other number of corners has no square of its own: each of its first
+// children is one, with the corner of the cage face at (0,0) and the face's
+// center at (1,1). `uv` holds the four corners of the isolated face there.
+const UNIT_SQUARE = [[0, 0], [1, 0], [1, 1], [0, 1]];
+function childPlace(place, c) {
+  if (!place.uv) return { face: place.face, child: c, uv: UNIT_SQUARE };
+  const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  const v = place.uv;
+  return { ...place, uv: [v[c], mid(v[c], v[(c + 1) % 4]), mid(v[0], v[2]), mid(v[(c + 3) % 4], v[c])] };
+}
+// One name per point of the surface, the same from every face that holds it.
+// The coordinates are dyadic, so the names compare exactly.
+function placedPoint(cage, place, x, y) {
+  const f = cage.faces[place.face];
+  const onEdge = (a, b, t) => (t === 0 ? `v${a}` : t === 1 ? `v${b}` : a < b ? `e${a}_${b}:${t}` : `e${b}_${a}:${1 - t}`);
+  if (place.child < 0) {
+    if (y === 0) return onEdge(f[0], f[1], x);
+    if (x === 1) return onEdge(f[1], f[2], y);
+    if (y === 1) return onEdge(f[3], f[2], x);
+    if (x === 0) return onEdge(f[0], f[3], y);
+    return `f${place.face}:${x}:${y}`;
+  }
+  const n = f.length, c = place.child;
+  if (x === 1 && y === 1) return `c${place.face}`;
+  if (y === 0) return onEdge(f[c], f[(c + 1) % n], x / 2);
+  if (x === 0) return onEdge(f[c], f[(c + n - 1) % n], y / 2);
+  if (x === 1) return `s${place.face}:${c}:${y}`;
+  if (y === 1) return `s${place.face}:${(c + n - 1) % n}:${x}`;
+  return `f${place.face}.${c}:${x}:${y}`;
+}
+
+// Merging. The exact patches are pieces of larger B-splines: beside a decaying
+// crease the isolation cuts a face into strips whose long seams, and whose
+// cuts across them, the surface does not have. Two blocks become one when they
+// share a whole side, are parametrized alike along it, and the surface is C2
+// across it, which is what a simple knot of a cubic carries; the shared knot
+// is dropped altogether where the surface does not need it. Nothing is
+// refitted: a merged net is the source nets with knots inserted and removed,
+// and a block that strays from its sources by more than MERGE_TOL of the
+// cage's size is emitted as those sources.
+//
+// Cuts the surface does not have go first, so what is left to join are its
+// real knot lines, and the smallest block is joined first, along its longest
+// side. A block never closes on itself (a closed face is a seam to every
+// reader of it) and is at most `mergeSpans` knot spans a side.
+const MERGE_TOL = 1e-11;
+function mergeExactPatches(cage, patches, placed, finest, opts) {
+  const maxSpans = opts.mergeSpans ?? 12;
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const p of cage.vertices) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], p[k]); hi[k] = Math.max(hi[k], p[k]); }
+  const tol = MERGE_TOL * Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+  const near = (a, b) => Math.abs(a[0] - b[0]) <= tol && Math.abs(a[1] - b[1]) <= tol && Math.abs(a[2] - b[2]) <= tol;
+  const mix = (a, s, b, t) => [a[0] * s + b[0] * t, a[1] * s + b[1] * t, a[2] * s + b[2] * t];
+
+  // { net, ku, kv, sides, from }: sides are the point names along v = min and
+  // v = max with u rising, u = max and u = min with v rising, at the finest
+  // level's spacing. `from` places each source patch in the block.
+  const blocks = patches.map((p, i) => {
+    const h = 2 ** -p.level, steps = 2 ** (finest - p.level), [a, b, c, d] = placed[i].uv;
+    const run = (q, r) => Array.from({ length: steps + 1 }, (_, k) => placedPoint(cage, placed[i], q[0] + (r[0] - q[0]) * k / steps, q[1] + (r[1] - q[1]) * k / steps));
+    return {
+      net: p.srf.ctrlNet.map((row) => row.map((q) => [q[0], q[1], q[2]])),
+      ku: [0, 0, 0, 0, h, h, h, h], kv: [0, 0, 0, 0, h, h, h, h],
+      sides: [run(a, b), run(b, c), run(d, c), run(a, d)],
+      from: [{ patch: i, at: [[0, 0], [h, 0], [h, h], [0, h]] }],
+    };
+  });
+  const keyOf = (ids) => {
+    const n = ids.length, fwd = `${ids[0]}|${ids[1]}|${ids[n - 2]}|${ids[n - 1]}|${n}`, back = `${ids[n - 1]}|${ids[n - 2]}|${ids[1]}|${ids[0]}|${n}`;
+    return fwd < back ? fwd : back;
+  };
+  const bySide = new Map();
+  const enter = (b) => b.sides.forEach((ids) => { const k = keyOf(ids); if (!bySide.has(k)) bySide.set(k, new Set()); bySide.get(k).add(b); });
+  const leave = (b) => b.sides.forEach((ids) => { const s = bySide.get(keyOf(ids)); if (s) s.delete(b); });
+  const live = new Set(blocks);
+  blocks.forEach(enter);
+
+  const length = (K) => K[K.length - 1] - K[0];
+  const spans = (K) => K.length - 7;
+  const reversed = (K) => K.map((_, i) => K[0] + K[K.length - 1] - K[K.length - 1 - i]);
+  // A quarter turn, which keeps the normal's side: the old u = max becomes v = min.
+  const turned = (b) => ({
+    net: b.net[0].map((_, i) => b.net.map((__, j) => b.net[b.net.length - 1 - j][i])),
+    ku: b.kv, kv: reversed(b.ku),
+    sides: [b.sides[1], b.sides[2].slice().reverse(), b.sides[3], b.sides[0].slice().reverse()],
+    from: b.from.map((s) => ({ patch: s.patch, at: s.at.map(([u, v]) => [v, b.ku[0] + b.ku[b.ku.length - 1] - u]) })),
+  });
+  const sideTo = (b, key, want) => { for (let k = 0, q = b; k < 4; k++, q = turned(q)) if (keyOf(q.sides[want]) === key) return q; return null; };
+  // Boehm insertion of one knot into rows along the second index.
+  const insertV = (net, K, t) => {
+    let k = 3; while (K[k + 1] <= t) k++;
+    const out = net.map((row) => {
+      const next = [];
+      for (let i = 0; i <= row.length; i++) {
+        if (i <= k - 3) next.push(row[i]);
+        else if (i > k) next.push(row[i - 1]);
+        else { const a = (t - K[i]) / (K[i + 3] - K[i]); next.push(mix(row[i - 1], 1 - a, row[i], a)); }
+      }
+      return next;
+    });
+    return { net: out, K: [...K.slice(0, k + 1), t, ...K.slice(k + 1)] };
+  };
+  // A and B joined at A's u = max and B's u = min, or null. `smoothest` asks
+  // for the shared knot to vanish; otherwise one simple knot may stay.
+  const join = (A, B, smoothest) => {
+    const ids = A.sides[1], other = B.sides[3];
+    if (ids.length !== other.length || ids.some((q, i) => q !== other[i])) return null;
+    if (length(A.kv) !== length(B.kv)) return null;
+    let a = A.net, b = B.net, Ka = A.kv, Kb = B.kv.map((t) => t - B.kv[0] + A.kv[0]);
+    for (const t of Kb.slice(4, -4)) if (!Ka.includes(t)) { if (smoothest) return null; ({ net: a, K: Ka } = insertV(a, Ka, t)); }
+    for (const t of Ka.slice(4, -4)) if (!Kb.includes(t)) { if (smoothest) return null; ({ net: b, K: Kb } = insertV(b, Kb, t)); }
+    const t = A.ku[A.ku.length - 1];
+    const L = A.ku.slice(0, -4), R = B.ku.slice(4).map((x) => x - B.ku[0] + t); // the knots before and after t
+    const x1 = L[L.length - 1], x2 = L[L.length - 2], x3 = L[L.length - 3], y1 = R[0], y2 = R[1], y3 = R[2];
+    const n = a.length, rowsOf = [];
+    const s0 = (y1 - t) / (y1 - x1);
+    const a1 = (t - x2) / (y1 - x2), a2 = (t - x1) / (y2 - x1);
+    const c1 = (t - x3) / (y1 - x3), c2 = (t - x2) / (y2 - x2), c3 = (t - x1) / (y3 - x1);
+    let vanish = true;
+    for (let j = 0; j < a[0].length; j++) {
+      const C = a[n - 1][j], p = a[n - 2][j], q = b[1][j];
+      if (!near(C, b[0][j]) || !near(C, mix(p, s0, q, 1 - s0))) return null;
+      const Qa = mix(p, 1 / a1, a[n - 3][j], -(1 - a1) / a1), Qb = mix(q, 1 / (1 - a2), b[2][j], -a2 / (1 - a2));
+      if (!near(Qa, Qb)) return null;
+      const Q = mix(Qa, 0.5, Qb, 0.5);
+      const R1 = mix(a[n - 3][j], 1 / c1, a[n - 4][j], -(1 - c1) / c1), R2 = mix(b[2][j], 1 / (1 - c3), b[3][j], -c3 / (1 - c3));
+      const whole = near(Q, mix(R1, 1 - c2, R2, c2));
+      if (!whole) vanish = false;
+      rowsOf.push({ Q, R1, R2 });
+    }
+    if (smoothest && !vanish) return null;
+    const pick = (k) => rowsOf.map((r) => r[k]);
+    const net = vanish
+      ? [...a.slice(0, n - 3), pick('R1'), pick('R2'), ...b.slice(3)]
+      : [...a.slice(0, n - 2), pick('Q'), ...b.slice(2)];
+    const ku = vanish ? [...L, ...R] : [...L, t, ...R];
+    if (spans(ku) > maxSpans || spans(Ka) > maxSpans) return null;
+    const shift = [t - B.ku[0], Ka[0] - B.kv[0]];
+    const out = {
+      net, ku, kv: Ka,
+      sides: [[...A.sides[0], ...B.sides[0].slice(1)], B.sides[1], [...A.sides[2], ...B.sides[2].slice(1)], A.sides[3]],
+      from: [...A.from, ...B.from.map((s) => ({ patch: s.patch, at: s.at.map(([u, v]) => [u + shift[0], v + shift[1]]) }))],
+    };
+    const far = new Set(out.sides[3]);
+    return out.sides[1].some((q) => far.has(q)) ? null : out;
+  };
+  for (const smoothest of [true, false]) {
+    let queue = [...live];
+    while (queue.length) {
+      queue.sort((p, q) => length(p.ku) * length(p.kv) - length(q.ku) * length(q.kv));
+      const next = [];
+      for (const b of queue) {
+        if (!live.has(b)) continue;
+        const keys = b.sides.map((ids) => [ids.length, keyOf(ids)]).sort((p, q) => q[0] - p[0]);
+        for (const [, key] of keys) {
+          const pair = [...bySide.get(key)];
+          if (pair.length !== 2) continue;
+          const o = pair[0] === b ? pair[1] : pair[0];
+          const A = sideTo(b, key, 1), B = sideTo(o, key, 3);
+          const m = A && B && join(A, B, smoothest);
+          if (!m) continue;
+          for (const q of [b, o]) { live.delete(q); leave(q); }
+          live.add(m); enter(m); next.push(m);
+          break;
+        }
+      }
+      queue = next;
+    }
+  }
+
+  // Faces that all met side to side still do. A join can leave a corner part
+  // way along a neighbor's side, where nothing that pairs whole borders sees
+  // the two meet, so a block is cut across at every corner on its sides. Where
+  // the isolation refined one region and not the next, the sources meet that
+  // way themselves and there is nothing to keep.
+  const cutV = (b, i) => {
+    const t = b.kv[0] + i, corner = new Map();
+    for (const { patch, at } of b.from) at.forEach((q, k) => { if (q[1] === t) corner.set(q[0], placedPoint(cage, placed[patch], ...placed[patch].uv[k])); });
+    const line = [...corner].sort((p, q) => p[0] - q[0]).map((e) => e[1]);
+    let net = b.net, K = b.kv;
+    while (K.filter((x) => x === t).length < 3) ({ net, K } = insertV(net, K, t));
+    const m = K.indexOf(t), below = (s) => (s.at[0][1] + s.at[2][1]) / 2 < t;
+    return [
+      { net: net.map((row) => row.slice(0, m)), ku: b.ku, kv: [...K.slice(0, m + 3), t], sides: [b.sides[0], b.sides[1].slice(0, i + 1), line, b.sides[3].slice(0, i + 1)], from: b.from.filter(below) },
+      { net: net.map((row) => row.slice(m - 1)), ku: b.ku, kv: [t, ...K.slice(m)], sides: [line, b.sides[1].slice(i), b.sides[2], b.sides[3].slice(i)], from: b.from.filter((s) => !below(s)) },
+    ];
+  };
+  if (finest === 0 && patches.length === cage.faces.length) {
+    const corners = new Set(), work = [...live];
+    const note = (b) => [b.sides[0], b.sides[2]].forEach((ids) => { corners.add(ids[0]); corners.add(ids[ids.length - 1]); });
+    work.forEach(note);
+    while (work.length) {
+      let b = work.pop(), at = -1;
+      const onSide = (q) => [q.sides[1], q.sides[3]].reduce((hit, ids) => (hit > 0 ? hit : ids.findIndex((id, i) => i > 0 && i < ids.length - 1 && corners.has(id))), -1);
+      if ((at = onSide(b)) < 0) at = onSide(b = turned(b));
+      if (at < 0) continue;
+      for (const q of live) if (q.from.some((f) => f.patch === b.from[0].patch)) live.delete(q);
+      const halves = cutV(b, at);
+      halves.forEach((h) => { live.add(h); note(h); });
+      work.length = 0;
+      work.push(...live);
+    }
+  }
+
+  const out = [];
+  for (const b of live) {
+    if (b.from.length === 1) { out.push(patches[b.from[0].patch]); continue; }
+    const srf = { degU: 3, degV: 3, knotsU: b.ku.map((t) => t - b.ku[0]), knotsV: b.kv.map((t) => t - b.kv[0]), ctrlNet: b.net.map((row) => row.map((q) => [q[0], q[1], q[2], 1])) };
+    const strays = b.from.some(({ patch, at }) => MERGE_PROBES.some(([s, t]) => {
+      const w = [(1 - s) * (1 - t), s * (1 - t), s * t, (1 - s) * t];
+      const uv = [0, 1].map((k) => at.reduce((sum, q, i) => sum + q[k] * w[i], 0));
+      return !near(surfacePointAndPartials(srf, uv[0] - b.ku[0], uv[1] - b.kv[0]).point, surfacePointAndPartials(patches[patch].srf, s, t).point);
+    }));
+    if (strays) out.push(...b.from.map((s) => patches[s.patch]));
+    else out.push({ srf, level: null, faceIndex: patches[b.from[0].patch].faceIndex, kind: 'merged', sources: b.from.length });
+  }
+  return out;
+}
+const MERGE_PROBES = [[0, 0], [1, 0], [1, 1], [0, 1], [0.5, 0.5], [0.25, 0.75]];
+
+// `{ merge: true }` joins the exact patches into larger B-splines wherever
+// they are one surface (mergeExactPatches); caps are never joined.
 export function subdToPatches(cage, opts = {}) {
   const maxIsolation = opts.maxIsolation ?? 3;
   const patches = [];
   const originalFaceCount = cage.faces.length;
-  const iso = isolateRegularFaces(cage, maxIsolation, (c, fi, ctx, level) => {
+  const placed = [];
+  const iso = isolateRegularFaces(cage, maxIsolation, (c, fi, ctx, level, place) => {
     const srf = regularFaceToPatch(c, fi, ctx);
     patches.push({ srf, level, faceIndex: fi, kind: 'regular' });
+    placed.push(place);
     return srf;
   }, opts.localShare ?? ISOLATION_LOCAL_SHARE);
   let current = iso.current;
   let live = iso.live;
   const emittedAtLevel = iso.emittedAtLevel;
   const level = iso.level;
+
+  if (opts.merge) patches.splice(0, patches.length, ...mergeExactPatches(cage, patches, placed, level, opts));
 
   const ctxFinal = buildTopology(current);
   const describe = (fi) => ({
@@ -645,8 +1037,8 @@ export function subdToPatches(cage, opts = {}) {
     // position — what a cap builder needs first, and the one point known
     // exactly when everything around it is not.
     extraordinary: current.faces[fi]
-      .filter((v) => ctxFinal.vertexEdges[v].length !== 4 || ctxFinal.vertexFaces[v].length !== 4)
-      .map((v) => ({ vertex: v, limitPosition: vertexLimitPosition(current, v, ctxFinal) })),
+      .filter((v, k, f) => !faceShape(current, fi, ctxFinal).corners[k])
+      .map((v) => ({ vertex: v, limitPosition: limitPositionAt(current, v, ctxFinal) })),
   });
 
   let caps = [];
@@ -689,14 +1081,21 @@ export function subdToPatches(cage, opts = {}) {
 //
 // The count is exact, caps included: whether a leftover region can be capped
 // is decided by topology alone, so the cap planner runs too.
+//
+// How far patches merge depends on the geometry, so with `merge` the answer is
+// the conversion's own.
 export function estimateSubdToPatches(cage, opts = {}) {
   const maxIsolation = opts.maxIsolation ?? 3;
+  if (opts.merge) {
+    const r = subdToPatches(cage, opts);
+    return { regular: r.patches.length - r.caps.length, caps: r.caps.length, patches: r.patches.length, uncovered: r.uncovered.length, levelsUsed: r.levelsUsed, uncoveredFraction: r.uncoveredFraction };
+  }
   let regular = 0;
   const iso = isolateRegularFaces(cage, maxIsolation, () => { regular++; return null; }, opts.localShare ?? ISOLATION_LOCAL_SHARE);
   let capped = 0, open = iso.live.length;
   if (opts.cap && iso.live.length) {
     const plan = planStarCaps(iso.current, buildTopology(iso.current), iso.live, iso.emittedAtLevel);
-    capped = plan.plans.length;
+    capped = plan.plans.length + plan.sharp.length;
     open = plan.refused.length;
   }
   return {
@@ -796,6 +1195,7 @@ export function estimateSubdToPatches(cage, opts = {}) {
 // is not done because it would perturb patches that are exactly the limit
 // surface to fix a disagreement below any consumer's tolerance.
 const CAP_QUARTER_BASIS = [27 / 64, 27 / 64, 9 / 64, 1 / 64]; // cubic Bernstein at t = 1/4
+const CAP_QUARTER_REVERSED = [1 / 64, 9 / 64, 27 / 64, 27 / 64]; // and at 3/4
 
 function linComb(terms) {
   let out = [0, 0, 0];
@@ -932,28 +1332,44 @@ function dyadicLimitProbe(outerCage, outerCtx, seedFaces) {
     alongEdge: (outerV0, outerV1) => {
       const v0 = vertexMap.get(outerV0), v1 = vertexMap.get(outerV1);
       const mid = edgeOrdinal.get(edgeKey(v0, v1));
-      return vertexLimitPosition(r2, edgeOrdinal1.get(edgeKey(v0, mid)), ctx2);
+      return limitPositionAt(r2, edgeOrdinal1.get(edgeKey(v0, mid)), ctx2);
     },
     // The limit surface at the center of the quarter of face `faceIdx` that
     // sits at corner `cornerSlot` — the face point of that child face.
-    quarterCentre: (outerFace, cornerSlot) => vertexLimitPosition(r2, faceBase1 + childBase[faceMap.get(outerFace)] + cornerSlot, ctx2),
+    quarterCentre: (outerFace, cornerSlot) => limitPositionAt(r2, faceBase1 + childBase[faceMap.get(outerFace)] + cornerSlot, ctx2),
   };
 }
 
 // Which leftover regions can be capped, decided before any geometry is
 // built. `emitted` maps a face index at this level to the patch already
 // emitted for it. Separate from the build because the pre-flight estimate
-// needs this answer without paying for the caps: on an open cage every
-// naked-boundary region refuses (508 of 1564 regions on a 16x16 plane), so an
-// estimate that assumed every region cappable would be half again too large.
+// needs this answer without paying for the caps.
+//
+// A region round a smooth star point takes the construction above. One at a
+// rounded rim corner, a rim star, the open end of a full crease, a crease
+// junction, or along a semi-sharp crease that outlasts the isolation takes
+// capSharpRegions' instead, and is listed in `sharp`.
 export function planStarCaps(cage, ctx, live, emitted) {
   const liveSet = new Set(live);
   const refused = [];
   const plans = [];
+  const sharp = [];
+  const plainAt = (v) => ctx.vertexEdges[v].every((e) => edgeKind(cage, e) === 0);
   for (const fi of live) {
     const f = cage.faces[fi];
     const reject = (reason) => { refused.push({ faceIndex: fi, reason }); };
     if (f.length !== 4) { reject(`face has ${f.length} corners, not 4`); continue; }
+    if (!f.every(plainAt)) {
+      const { kinds, corners } = faceShape(cage, fi, ctx);
+      const soft = (k) => kinds[k] === 2 || kinds[(k + 3) % 4] === 2;
+      const bad = [0, 1, 2, 3].filter((k) => !corners[k]);
+      if (bad.length > 1 && !bad.every(soft)) { reject(`face touches ${bad.length} extraordinary vertices, not exactly 1 — raise maxIsolation`); continue; }
+      const open = [0, 1, 2, 3].some((k) => corners[k] && corners[(k + 1) % 4] && !kinds[k]
+        && !emitted.has(faceAcrossEdge(ctx, fi, f[k], f[(k + 1) % 4])));
+      if (open) { reject('an edge away from the extraordinary vertex is not bordered by an emitted patch'); continue; }
+      sharp.push({ fi, kinds, corners });
+      continue;
+    }
     const ex = f.filter((v) => ctx.vertexEdges[v].length !== 4 || ctx.vertexFaces[v].length !== 4);
     if (ex.length !== 1) { reject(`face touches ${ex.length} extraordinary vertices, not exactly 1 — raise maxIsolation`); continue; }
     const rot = f.indexOf(ex[0]);
@@ -968,13 +1384,13 @@ export function planStarCaps(cage, ctx, live, emitted) {
     if (!liveSet.has(nEA) || !liveSet.has(nCE)) { reject('the two edges at the extraordinary vertex are not both shared with another uncovered region'); continue; }
     plans.push({ fi, E, a, b, c, nAB, nBC, nEA, nCE, rot });
   }
-  return { plans, refused };
+  return { plans, sharp, refused };
 }
 
 // One cap per cappable leftover region; the rest are returned as refusals
 // naming what the region failed.
 export function capStarRegions(cage, ctx, live, emitted) {
-  const { plans, refused } = planStarCaps(cage, ctx, live, emitted);
+  const { plans, sharp, refused } = planStarCaps(cage, ctx, live, emitted);
 
   // Boundary rows first, straight out of the neighbors' own nets.
   for (const p of plans) {
@@ -1074,5 +1490,151 @@ export function capStarRegions(cage, ctx, live, emitted) {
       },
     });
   }
+  caps.push(...capSharpRegions(cage, ctx, sharp, emitted));
   return { caps, refused };
+}
+
+// The caps at a rim or a crease. Same idea as the star cap, with the cut
+// lines taken into account, so most of the sixteen control points are still
+// the limit surface's own:
+//   corners      limitPositionAt, exact for every kind of vertex;
+//   cut edges    a rim or full crease is a uniform cubic curve through its
+//                own line of points, so its row is exact even at a rounded
+//                corner;
+//   other edges  the emitted neighbor's row where there is one, else the
+//                uniform masks at every regular end;
+//   interiors    (4v + 2(ePrev + eNext) + diag)/9 at every regular corner.
+// What is left is beside an irregular corner. Each such edge point is solved
+// to pass through the limit surface a quarter of the way along its edge, and
+// each such interior point through the (1/4, 1/4) point of that corner. Edge
+// rows are kept per edge, so two caps that share one read the same numbers.
+function capSharpRegions(cage, ctx, regions, emitted) {
+  if (!regions.length) return [];
+  const V = cage.vertices;
+  const probe = dyadicLimitProbe(cage, ctx, regions.map((r) => r.fi));
+  const corner = new Map();
+  const cornerAt = (v) => {
+    if (!corner.has(v)) corner.set(v, limitPositionAt(cage, v, ctx));
+    return corner.get(v);
+  };
+  const shapes = new Map(regions.map((r) => [r.fi, r]));
+  const shapeOf = (fi) => {
+    if (!shapes.has(fi)) shapes.set(fi, { fi, ...faceShape(cage, fi, ctx) });
+    return shapes.get(fi);
+  };
+  // The Bezier point next to v on edge v->w, or null where no mask gives it.
+  const nearPoint = (v, w, e) => {
+    const kind = edgeKind(cage, e);
+    if (kind === 2) return null;
+    if (kind === 1) {
+      let lines = 0, soft = 0;
+      for (const q of ctx.vertexEdges[v]) { const k = edgeKind(cage, q); if (k === 1) lines++; else if (k === 2) soft++; }
+      return lines >= 2 && !soft && markedCornerKind(cage, ctx, v) !== 2 ? scale(add(scale(V[v], 2), V[w]), 1 / 3) : null;
+    }
+    const terms = [[V[v], 8], [V[w], 4]];
+    for (const fi of e.faces) {
+      const f = cage.faces[fi], k = f.indexOf(v);
+      if (f.length !== 4 || !shapeOf(fi).corners[k]) return null;
+      const ahead = f[(k + 1) % 4] === w;
+      terms.push([V[f[(k + (ahead ? 3 : 1)) % 4]], 2], [V[f[(k + 2) % 4]], 1]);
+    }
+    return scale(linComb(terms), 1 / 18);
+  };
+  const rows = new Map();
+  const rowOf = (p, q) => {
+    const key = edgeKey(p, q);
+    if (!rows.has(key)) {
+      const lo = Math.min(p, q), hi = Math.max(p, q);
+      const e = ctx.edgeMap.get(key);
+      const beside = e.faces.find((fi) => emitted.has(fi) && emitted.get(fi));
+      if (beside !== undefined) {
+        const row = patchBoundaryRow(emitted.get(beside), cage.faces[beside], lo, hi);
+        if (!corner.has(lo)) corner.set(lo, row[0]);
+        if (!corner.has(hi)) corner.set(hi, row[3]);
+        rows.set(key, [row[1], row[2]]);
+      } else {
+        const a = cornerAt(lo), b = cornerAt(hi);
+        let n0 = nearPoint(lo, hi, e), n1 = nearPoint(hi, lo, e);
+        const [w0, w1, w2, w3] = CAP_QUARTER_BASIS;
+        if (!n0 || !n1) {
+          const rest = (from, near, far) => linComb([[probe.alongEdge(near, far), 1], [cornerAt(near), -w0], [cornerAt(far), -w3], ...from]);
+          if (n0) n1 = scale(rest([[n0, -w2]], hi, lo), 1 / w1);
+          else if (n1) n0 = scale(rest([[n1, -w2]], lo, hi), 1 / w1);
+          else {
+            const r0 = rest([], lo, hi), r1 = rest([], hi, lo), det = w1 * w1 - w2 * w2;
+            n0 = linComb([[r0, w1 / det], [r1, -w2 / det]]);
+            n1 = linComb([[r1, w1 / det], [r0, -w2 / det]]);
+          }
+        }
+        corner.set(lo, a); corner.set(hi, b);
+        rows.set(key, [n0, n1]);
+      }
+    }
+    const r = rows.get(key);
+    return p < q ? r : [r[1], r[0]];
+  };
+  // Copied rows first, so a corner a neighbor already carries keeps its value.
+  for (const { fi } of regions) {
+    const f = cage.faces[fi];
+    for (let k = 0; k < 4; k++) {
+      const p = f[k], q = f[(k + 1) % 4];
+      if (ctx.edgeMap.get(edgeKey(p, q)).faces.some((g) => emitted.has(g))) rowOf(p, q);
+    }
+  }
+  const AT = [[0, 0], [3, 0], [3, 3], [0, 3]], IN = [[1, 1], [2, 1], [2, 2], [1, 2]];
+  return regions.map(({ fi, corners }) => {
+    const f = cage.faces[fi];
+    const g = [[null, null, null, null], [null, null, null, null], [null, null, null, null], [null, null, null, null]];
+    for (let k = 0; k < 4; k++) {
+      const [i0, j0] = AT[k], [i1, j1] = AT[(k + 1) % 4];
+      const [near, far] = rowOf(f[k], f[(k + 1) % 4]);
+      g[(2 * i0 + i1) / 3][(2 * j0 + j1) / 3] = near;
+      g[(i0 + 2 * i1) / 3][(j0 + 2 * j1) / 3] = far;
+    }
+    for (let k = 0; k < 4; k++) g[AT[k][0]][AT[k][1]] = cornerAt(f[k]);
+    const open = [];
+    for (let k = 0; k < 4; k++) {
+      if (!corners[k]) { open.push(k); continue; }
+      g[IN[k][0]][IN[k][1]] = scale(linComb([[V[f[k]], 4], [V[f[(k + 1) % 4]], 2], [V[f[(k + 3) % 4]], 2], [V[f[(k + 2) % 4]], 1]]), 1 / 9);
+    }
+    // One unknown and one condition per irregular corner.
+    const at = (k) => [IN[k][0] === 1 ? CAP_QUARTER_BASIS : CAP_QUARTER_REVERSED, IN[k][1] === 1 ? CAP_QUARTER_BASIS : CAP_QUARTER_REVERSED];
+    const M = open.map((k) => { const [bu, bv] = at(k); return open.map((m) => bu[IN[m][0]] * bv[IN[m][1]]); });
+    const rhs = open.map((k) => {
+      const [bu, bv] = at(k);
+      const terms = [[probe.quarterCentre(fi, k), 1]];
+      for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) if (g[i][j]) terms.push([g[i][j], -bu[i] * bv[j]]);
+      return linComb(terms);
+    });
+    solvePoints(M, rhs).forEach((p, m) => { g[IN[open[m]][0]][IN[open[m]][1]] = p; });
+    const star = corners.findIndex((ok) => !ok);
+    return {
+      faceIndex: fi,
+      star: f[star],
+      starLimitPosition: cornerAt(f[star]),
+      vertexLoop: f.slice(),
+      srf: {
+        degU: 3, degV: 3, knotsU: CLAMPED_PATCH_KNOTS, knotsV: CLAMPED_PATCH_KNOTS,
+        ctrlNet: g.map((row) => row.map((q) => [q[0], q[1], q[2], 1])),
+      },
+    };
+  });
+}
+
+// Gaussian elimination with points on the right; the systems here are at most
+// 4x4 and diagonally dominant.
+function solvePoints(M, rhs) {
+  const n = M.length, A = M.map((r) => r.slice()), b = rhs.map((p) => p.slice());
+  for (let c = 0; c < n; c++) {
+    for (let r = c + 1; r < n; r++) {
+      const k = A[r][c] / A[c][c];
+      for (let j = c; j < n; j++) A[r][j] -= k * A[c][j];
+      b[r] = add(b[r], scale(b[c], -k));
+    }
+  }
+  for (let r = n - 1; r >= 0; r--) {
+    for (let j = r + 1; j < n; j++) b[r] = add(b[r], scale(b[j], -A[r][j]));
+    b[r] = scale(b[r], 1 / A[r][r]);
+  }
+  return b;
 }

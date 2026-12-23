@@ -604,9 +604,7 @@ test('localizing the isolation refinement is a cost change: every control point 
 // off the cage: a regular cage emits one per face, a 6-face box emits 168.
 // The estimate runs the real isolation walk and skips only the geometry, so
 // the test that matters is that it names the number the conversion goes on to
-// produce — on cages where capping succeeds and on open ones where hundreds of
-// star regions refuse it and a count that assumed otherwise would be half
-// again too large.
+// produce, on cages where capping succeeds and on ones where it is refused.
 test('the pre-flight estimate names the exact number of surfaces the conversion emits', () => {
   const cages = [
     ['box cage', superbBoxCage([0, 0, 0], [25, 25, 25], 1)],
@@ -614,7 +612,7 @@ test('the pre-flight estimate names the exact number of surfaces the conversion 
     ['ellipsoid', superbEllipsoidCage([0, 0, 0], [30, 20, 12], 2)],
     ['torus — regular everywhere', superbTorusCage([0, 0, 0], 30, 10, 8)],
     ['cylinder — n-gon caps', superbCylinderCage([0, 0, 0], 25, 50, 8)],
-    ['an open plane, whose whole naked border refuses capping', superbPlaneCage([0, 0, 0], 50, 50, 8)],
+    ['an open plane, capped at its four rounded corners', superbPlaneCage([0, 0, 0], 50, 50, 8)],
     ['an extruded cage', extrudedBoxCage()],
   ];
   for (const [name, cage] of cages) {
@@ -630,14 +628,16 @@ test('the pre-flight estimate names the exact number of surfaces the conversion 
       }
     }
   }
-  // The open plane is in that list because
-  // if refusals were not modeled the estimate would be this much too big.
+  // Refusals have to be in the sample, or a count that ignored them would pass.
+  const refused = estimateSubdToPatches(extrudedBoxCage(), { maxIsolation: 0, cap: true });
+  assert.ok(refused.uncovered > 10, `got ${refused.uncovered}`);
+  assert.equal(refused.uncovered, subdToPatches(extrudedBoxCage(), { maxIsolation: 0, cap: true }).uncovered.length);
+  // On an open sheet the whole rim converts exactly.
   const plane = superbPlaneCage([0, 0, 0], 50, 50, 16);
-  const est = estimateSubdToPatches(plane, { maxIsolation: 3, cap: true });
   const real = subdToPatches(plane, { maxIsolation: 3, cap: true });
-  assert.equal(est.patches, real.patches.length);
-  assert.ok(real.uncovered.length > 100,
-    `the open-cage fixture must produce refusals to be testing anything (got ${real.uncovered.length})`);
+  assert.equal(real.uncovered.length, 0);
+  assert.equal(real.caps.length, 4);
+  assert.equal(estimateSubdToPatches(plane, { maxIsolation: 3, cap: true }).patches, real.patches.length);
 });
 
 test('the estimate never mutates the cage it was given', () => {

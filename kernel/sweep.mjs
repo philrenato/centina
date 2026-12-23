@@ -1289,7 +1289,7 @@ export function sweepNProfiles(rail, profiles, uSampleCount = 24, degU = 3, degV
     const centroid = sum.map((s) => s / crv.ctrlPts.length);
     const hit = closestPointOnCurve(rail, centroid);
     if (hit.ambiguous) {
-      throw new Error(`sweepNProfiles: profile ${idx + 1}'s closest point on the rail is AMBIGUOUS (nearly equidistant from rail parameters ${hit.u.toFixed(6)} and ${hit.ambiguousWith.toFixed(6)}) — the rail passes near itself more than once, so there is no single station for this profile; reposition it further from the rail's other pass, or use a rail that doesn't loop back near itself`);
+      throw Object.assign(new Error(`sweepNProfiles: profile ${idx + 1}'s closest point on the rail is AMBIGUOUS (nearly equidistant from rail parameters ${hit.u.toFixed(6)} and ${hit.ambiguousWith.toFixed(6)}) — the rail passes near itself more than once, so there is no single station for this profile; reposition it further from the rail's other pass, or use a rail that doesn't loop back near itself`), { profiles: [idx] });
     }
     return { crv, idx, u: hit.u };
   });
@@ -1297,7 +1297,7 @@ export function sweepNProfiles(rail, profiles, uSampleCount = 24, degU = 3, degV
   stationed.sort((a, b) => a.u - b.u);
   for (let i = 1; i < stationed.length; i++) {
     if (stationed[i].u - stationed[i - 1].u < (uMax - uMin) * SWEEP_N_STATION_REL_TOL) {
-      throw new Error(`sweepNProfiles: profile ${stationed[i - 1].idx + 1} and profile ${stationed[i].idx + 1} both station at (nearly) the same rail parameter (~${stationed[i].u.toFixed(6)}) — two cross-sections can't occupy the same point along the rail; reposition one of them`);
+      throw Object.assign(new Error(`sweepNProfiles: profile ${stationed[i - 1].idx + 1} and profile ${stationed[i].idx + 1} both station at (nearly) the same rail parameter (~${stationed[i].u.toFixed(6)}) — two cross-sections can't occupy the same point along the rail; reposition one of them`), { profiles: [stationed[i - 1].idx, stationed[i].idx] });
     }
   }
 
@@ -1508,7 +1508,7 @@ export function sweep2(rail1, rail2, profile, opts = {}) {
     const widthVec = sub(p2, p1);
     const width = length(widthVec);
     if (width < SWEEP2_MIN_WIDTH) {
-      throw new Error(`sweep2: rail 1 and rail 2 coincide (or cross) at rail-fraction v=${v.toFixed(6)} (station ${k + 1}/${vStations.length}) — the width axis between them is undefined there; the two rails must stay separated along their full shared length`);
+      throw Object.assign(new Error(`sweep2: rail 1 and rail 2 coincide (or cross) at rail-fraction v=${v.toFixed(6)} (station ${k + 1}/${vStations.length}) — the width axis between them is undefined there; the two rails must stay separated along their full shared length`), { at: p1 });
     }
     return { v, p1, p2, width, xAxis: normalize(widthVec) };
   });
@@ -1535,7 +1535,7 @@ export function sweep2(rail1, rail2, profile, opts = {}) {
   const width0Vec = sub(end, start);
   const width0 = length(width0Vec);
   if (width0 < SWEEP2_MIN_WIDTH) {
-    throw new Error('sweep2: the profile curve needs distinct start/end points (its own two endpoints define the rail-anchor width axis) — this profile\'s start and end are coincident or nearly so (a closed/periodic profile has no defined anchor pair)');
+    throw Object.assign(new Error('sweep2: the profile curve needs distinct start/end points (its own two endpoints define the rail-anchor width axis) — this profile\'s start and end are coincident or nearly so (a closed/periodic profile has no defined anchor pair)'), { profiles: [0] });
   }
   const xAxisP = normalize(width0Vec);
   const yAxisP = anyPerpendicular(xAxisP);

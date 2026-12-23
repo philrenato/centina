@@ -63,10 +63,45 @@ export function basisFuns(i, u, p, U) {
   return basisFunsInto(i, u, p, U, new Array(p + 1).fill(0));
 }
 
+// Order 1, degree at least 1: A2.3 reads only the degree p-1 functions and the
+// last column of knot differences, so it is written out on the basis row itself,
+// with the same operations in the same order — the same values to the last bit.
+function firstDersInto(i, u, p, U, row0, row1) {
+  ensureScratch(p);
+  const left = sLeft, right = sRight;
+  row0[0] = 1.0;
+  for (let j = 1; j < p; j++) {
+    left[j] = u - U[i + 1 - j];
+    right[j] = U[i + j] - u;
+    let saved = 0.0;
+    for (let r = 0; r < j; r++) {
+      const temp = row0[r] / (right[r + 1] + left[j - r]);
+      row0[r] = saved + right[r + 1] * temp;
+      saved = left[j - r] * temp;
+    }
+    row0[j] = saved;
+  }
+  left[p] = u - U[i + 1 - p];
+  right[p] = U[i + p] - u;
+  let saved = 0.0, before = 0.0; // `before`: the previous function's share of this derivative
+  for (let r = 0; r < p; r++) {
+    const N = row0[r], width = right[r + 1] + left[p - r];
+    const temp = N / width;
+    row0[r] = saved + right[r + 1] * temp;
+    saved = left[p - r] * temp;
+    const inv = 1.0 / width;
+    row1[r] = (before + -inv * N) * p;
+    before = inv * N;
+  }
+  row0[p] = saved;
+  row1[p] = before * p;
+}
+
 // A2.3 — basis functions and their derivatives up to order `n` (n<=p), at
 // span i. Returns ders[k][j] = d^k/du^k of the j-th nonzero basis function.
 // `out` must be an array of n+1 rows, each with room for p+1 entries.
 export function dersBasisFunsInto(i, u, p, n, U, out) {
+  if (n === 1 && p >= 1) { firstDersInto(i, u, p, U, out[0], out[1]); return out; }
   ensureScratch(p);
   const left = sLeft, right = sRight, ndu = sNdu, a = sA;
   const w = p + 1;                       // row stride of the ndu matrix

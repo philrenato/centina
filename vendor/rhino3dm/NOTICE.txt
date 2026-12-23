@@ -26,22 +26,27 @@ which writing a SubD requires.
 `rebuild.sh` in this directory reproduces the build from an upstream checkout.
 
 
-WHAT THE TWO PATCHES CHANGE
+WHAT THE PATCHES CHANGE
 ----------------------------------------------------------------
-This build is modified, and the modification is ours. The two patches in
+This build is modified, and the modification is ours. The four patches in
 this directory are the exact diffs.
 
-`brep_authoring.patch` adds bindings for ON_Brep's own existing construction API
-(AddSurface, AddEdgeCurve, AddTrimCurve, NewVertex, NewEdge, NewFace, NewLoop,
-NewTrim, the tolerance setters, Compact) to `src/bindings/bnd_brep.{h,cpp}`. No
-openNURBS or rhino3dm behavior is changed and nothing is reimplemented — the
-capability was already in ON_Brep and was simply not reachable from JavaScript.
+`brep_authoring.patch` binds ON_Brep's own construction API (AddSurface,
+AddEdgeCurve, AddTrimCurve, NewVertex, NewEdge, NewFace, NewLoop, NewTrim, the
+tolerance setters, Compact) in `src/bindings/bnd_brep.{h,cpp}`.
 
-`subd_authoring.patch` does the same for ON_SubD in `src/bindings/bnd_subd.{h,cpp}`:
-bindings for AddVertex, AddFace4, AddFace (from a vertex index list),
-SetEdgeCrease, SetEdgeSharpness, UpdateUnsetTagsAndSectorCoefficients and
-IsValid, so a SubD can be built and written as well as read. Like the Brep
-patch, it reaches construction API that ON_SubD already has and changes no
+`subd_authoring.patch` binds ON_SubD's AddVertex, AddFace4, AddFace (from a
+vertex index list), SetEdgeCrease, SetEdgeSharpness,
+UpdateUnsetTagsAndSectorCoefficients and IsValid in
+`src/bindings/bnd_subd.{h,cpp}`, so a SubD can be written as well as read.
+
+`annotation_authoring.patch` adds a binding that writes an aligned linear
+dimension and reads back its measurement and text.
+
+`trim_curve.patch` adds BrepTrim.uvSamples, which returns points on a trim's
+2-D curve in the surface's NURBS parameters.
+
+The patches call what openNURBS already provides and change none of its
 behavior.
 
 The only other local change is the trailing `export default rhino3dm;` that

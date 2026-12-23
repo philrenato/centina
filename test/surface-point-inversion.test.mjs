@@ -165,3 +165,23 @@ test('closestPointOnSurface crosses a torus seam instead of pinning against it',
     assert.ok(d < 1e-4, `returned point diverges from the target by ${d}`);
   }
 });
+
+// A start (`near`) is taken only where it lands on the surface: there it is the
+// search's own answer, and anywhere else the search runs from its grid as before.
+test('closestPointOnSurface: a start that lands on the surface gives the search\'s answer, any other start changes nothing', () => {
+  const srf = makeTorusSrf();
+  const uMax = srf.knotsU[srf.knotsU.length - 1], vMax = srf.knotsV[srf.knotsV.length - 1];
+  for (const [u, v] of [[0.3, 0.7], [1.9, 2.2], [3.1, 0.4]].map(([a, b]) => [a * uMax / 4, b * vMax / 4])) {
+    const on = surfacePoint(srf, u, v);
+    const full = closestPointOnSurface(srf, on);
+    const warm = closestPointOnSurface(srf, on, { near: { u: u + 0.01, v: v - 0.01, within: 1e-6 } });
+    assert.ok(warm.distance <= 1e-6 && full.distance <= 1e-6, `${warm.distance} ${full.distance}`);
+    assert.ok(Math.hypot(...warm.point.map((x, k) => x - full.point[k])) < 1e-6);
+    // the far side of the ring is on the surface too, but not near this point: refused, and the grid's answer stands
+    const far = closestPointOnSurface(srf, on, { near: { u: u + uMax / 2, v, within: 1e-6 } });
+    assert.deepEqual(far, full);
+  }
+  // a point off the surface is never answered from a start
+  const off = [7.5, 0.3, 0.2];
+  assert.deepEqual(closestPointOnSurface(srf, off, { near: { u: 0, v: 0, within: 1e-6 } }), closestPointOnSurface(srf, off));
+});

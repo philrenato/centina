@@ -7,59 +7,56 @@
 
 # Centina
 
-A NURBS kernel in plain JavaScript. No dependencies, no build step, no renderer,
-no DOM — just math over plain serializable data.
+A NURBS kernel in plain JavaScript: geometry math over plain serializable data,
+with no runtime dependencies, no build step, no renderer and no DOM.
 
 Centina is the geometry kernel of [Unreason3D](#the-app), a NURBS modeler built
 to teach CAD to design students.
 
-> **Pre-alpha.** `0.1.0-alpha.11`. The API is not frozen and the
-> [capability map](#what-it-does-not-do) is not short. Read it before you build
-> on this.
+> **Alpha.** `0.1.0-alpha.12`. The API is not frozen and can change between
+> alpha releases. Read [what it does not do](#what-it-does-not-do) before you
+> build on it.
 
-Not on npm. Clone this repository, or `npm install` it from its git URL.
+Centina is not on npm. Clone this repository, or `npm install` it from its git
+URL. It needs Node 18 or later.
 
 ## What it is
 
-- **Curves and surfaces** — evaluation, derivatives, closest point, arc length,
-  knot insertion, degree elevation, splitting, joining.
-- **Construction** — line, arc, circle, ellipse, squircle; extrude, revolve,
+- **Curves and surfaces**: evaluation, derivatives, closest point, arc length,
+  knot insertion, degree elevation, interpolation, fitting, splitting, joining.
+- **Construction**: line, arc, circle, ellipse, squircle; extrude, revolve,
   loft, sweep (1- and 2-rail), Gordon network surface, Coons patch, blend
   curves, blend surfaces between two surface edges (G1 or G2), offset.
-- **Trimming and booleans** — surface-surface intersection, trimmed surfaces,
-  B-rep sewing, union/intersect/difference on solids.
-- **Fillets** — rolling-ball edge blends at constant and variable radius,
-  chamfers, corner patches.
-- **SubD** — Catmull-Clark, exact limit positions, and a ToNURBS bridge that
-  converts a cage to bicubic patches.
-- **Lattices, deformers and dynamics** — lattice graphs clipped to a closed
-  body, a directional light deformer for quad cages, and coarse-cage XPBD
-  with bonds that hold a cage to a host surface.
-- **Measurement** — mass properties, curvature, deviation across a shared edge.
-- **Interchange** — `.3dm` (Rhino) read and write, from a **separate entry
-  point**: `import { ... } from 'centina/io3dm'`.
-- **Shading data**, which is not geometry and is here because the app it came
-  from keeps it here: AgX tone mapping, HDRI environment recipes and their
-  rasteriser, and a material pack. Numbers in, typed arrays out, like the rest —
-  but nothing in this group renders anything, and none of it is what the package
-  is for.
+- **Trimming and solids**: surface-surface intersection, trimmed surfaces, B-rep
+  sewing, union, difference and intersection, shelling, push/pull of a face,
+  hole removal.
+- **Fillets**: rolling-ball sections and blend surfaces at constant and variable
+  radius, chamfer sections, corner patches.
+- **SubD**: Catmull-Clark, exact limit positions, and conversion of a cage to
+  bicubic NURBS patches.
+- **Measurement**: mass properties, curvature, continuity grades across the edges
+  of a body.
+- **Drawing and fabrication**: hidden-line drawings, surface flattening.
+- **Lattices, deformers and dynamics**: lattice graphs clipped to a closed body,
+  a directional light deformer for quad cages, and coarse-cage XPBD with bonds
+  that hold a cage to a host surface.
+- **Interchange**: `.3dm` (Rhino) read and write, from a separate entry point,
+  `centina/io3dm`.
+- **Shading data**: AgX tone mapping, HDRI environment recipes with their
+  rasterizer, and a material pack. These came with the app. They return numbers
+  and typed arrays and draw nothing.
 
-`io3dm` sits outside `kernel/`, and the boundary is a provenance one:
-**`kernel/` is clean-room**, hand-derived from published research with no code
-taken from another kernel, while `io3dm` converts against rhino3dm/OpenNURBS's
-representation and is attributed third-party infrastructure. It takes an
-awaited `rhino3dm()` instance as its first argument rather than importing one,
-so Centina itself has **no runtime dependencies** — supply rhino3dm if you want
-`.3dm`, and nothing is pulled in if you do not.
-
-The routines are hand-derived from published research — Piegl & Tiller *The
-NURBS Book* first among about ninety works — and cited per function.
+`kernel/` is clean-room code, hand-derived from published research with no code
+taken from another kernel. The sources are cited per function, Piegl & Tiller's
+*The NURBS Book* first among them. `io3dm.mjs` sits outside `kernel/` because it
+converts to and from rhino3dm/OpenNURBS's representation, which makes it
+attributed third-party infrastructure. You pass it an awaited `rhino3dm()`
+instance, so rhino3dm is needed only if you want `.3dm`.
 
 ## The data contract
 
-There are no classes. A curve and a surface are plain objects, and control
-points are `[x, y, z, w]` — homogeneous, weight last — everywhere without
-exception.
+There are no classes. A curve and a surface are plain objects, and control points
+are always `[x, y, z, w]`, homogeneous with the weight last.
 
 ```js
 // a curve
@@ -69,12 +66,12 @@ exception.
 { degU: 2, knotsU: [...], degV: 1, knotsV: [...], ctrlNet: [[[10,0,0,1], ...], ...] }
 ```
 
-`ctrlNet` is indexed `[u][v]`, and everything is JSON-serializable — store it,
-post it to a worker or diff it without a serializer.
+`ctrlNet` is indexed `[u][v]`. Everything is JSON-serializable, so you can store
+it, send it to a worker or compare it directly.
 
-**A curve's domain is not `[0,1]`.** It runs from `knots[0]` to
-`knots[knots.length - 1]`, and for a circle built by `makeCircle` that is `0..4`
-— one unit per quadrant. Ask the knot vector, never assume.
+A curve's domain runs from `knots[0]` to `knots[knots.length - 1]`, which is
+usually not `[0, 1]`. A circle from `makeCircle` runs `0..4`, one unit per
+quadrant.
 
 ## A worked example
 
@@ -84,7 +81,7 @@ import { makeCircle, extrude, curvePoint, surfacePoint } from 'centina';
 // a circle of radius 10 in the XY plane
 const circle = makeCircle([0, 0, 0], [1, 0, 0], [0, 1, 0], 10);
 
-// evaluate it — the domain runs 0..4, not 0..1
+// evaluate it: the domain runs 0..4
 const [x, y, z] = curvePoint(circle, 1);        // quarter of the way round
 
 // sweep it into a cylinder wall 20 tall
@@ -92,36 +89,49 @@ const wall = extrude(circle, [0, 0, 1], 20);
 const p = surfacePoint(wall, 1, 0.5);           // (u, v) on that surface
 ```
 
-Deep imports take one routine without pulling in the rest:
+You can also import a single module:
 
 ```js
 import { curvePoint } from 'centina/curve.mjs';
 ```
 
+## Booleans
+
+`solidBoolean(solidA, solidB, operation)` takes two closed solids, each given as
+trimmed NURBS faces plus a triangle mesh of them. It returns a closed solid, or
+`{ ok: false, reason, place }` saying why it refused and where. Faces closer
+together than the document tolerance (0.001 by default, in model units) are
+treated as coincident.
+
 ## What it does **not** do
 
-- **No STEP import.** It needs tolerant modeling, which is not built.
-- **No tolerant modeling or geometry healing.** Input is expected to be clean.
-- **No non-manifold topology.**
-- **No face-face blend with hold lines.**
-- **Booleans do not close on every placement.** A cylinder through a box
-  intersects into one closed solid at all 24 seam angles measured, but unions
-  and differences only at the 8 where the seam lines up with the box. Two
-  spheres — both faces wrapped, both poled — close on all three operations. Two
-  cylinder walls on crossed axes intersect and do nothing else.
-- **The intersector's seed search misses cuts.** Sweeping a plane through a
-  cylinder wall, 36 of 119 transversal crossings came back "no intersection
-  found", at fixed parameters between seed nodes whatever the geometry. A
-  boolean handed no curves then refuses for the wrong reason.
-- **SubD exact limit evaluation is scoped to interior vertices** whose creases
-  decay. Boundary vertices are excluded, which affects holed cages.
-- **Stam's full arbitrary-(u,v) construction is not built.**
-- **No global constraint solver.**
+- No STEP import or export, and no IGES. The Unreason3D app handles both
+  through OpenCascade compiled to WebAssembly, which is not part of Centina.
+- No general tolerant modeling or geometry healing. Input is expected to be
+  clean. Gaps wider than the document tolerance are not closed by the booleans.
+- No non-manifold topology.
+- Booleans can refuse a valid pair. Check `ok` before you use the result.
+- No single call that fillets a solid. The kernel builds the sections, blend
+  surfaces and corner patches; the app trims the neighboring faces and sews the
+  result. The torus corner piece needs its two paired rounds to have the same
+  radius.
+- No face-face blend with hold lines.
+- `removeHole` cannot separate crossing holes. With two equal through holes
+  that cross, picking either one removes both.
+- `intersectSurfaces` returns one curve and can miss a cut. Use
+  `intersectSurfacesComplete`, which searches for every component and reports
+  in `loopSearchProven` whether the search finished.
+- No exact SubD evaluation at arbitrary (u, v) next to an extraordinary
+  vertex (Stam's method). Limit positions are exact at cage vertices, and
+  regular faces convert to exact patches. Around extraordinary vertices,
+  `subdToPatches` covers the rest with approximate cap patches if you pass
+  `cap: true`, and otherwise reports it as uncovered.
+- No sketch or geometric constraint solver.
 
-## When you get it wrong
+## Bad arguments
 
-Every public entry point refuses a malformed argument **by name** rather than
-throwing a `TypeError` from three frames down:
+Curve and surface evaluation, and many of the functions built on them, refuse a
+malformed argument by name:
 
 ```js
 curvePoint({}, 0.5)
@@ -132,27 +142,25 @@ curvePoint(circle, 99)
 // defined there, and evaluating anyway returns a plausible-looking point that means nothing
 ```
 
+Not every function does this yet. Some still throw a plain `TypeError` when
+handed `null` or the wrong shape.
+
 ## Tests
 
 ```
+npm install
 npm test
 ```
 
-From the repo root, in about a minute. A handful of interop tests need
-`rhino3dm` (a dev dependency) and cover `.3dm` read/write; the rest is pure
-kernel and needs nothing.
-
-`node --test test/` does **not** work on Node ≥ 22 — positional arguments are
-files and globs, not directories. Use `npm test`, or `node --test 'test/*.test.mjs'`.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the details.
 
 ## The app
 
-Unreason3D is a single-file NURBS modeler — one `.html`, no build step. Centina
-is what it is built on, and `kernel/` is the source of truth. The app carries
-generated copies of some kernel modules inline because it has no build step;
-those are artifacts, not forks.
+Unreason3D is a NURBS modeler that runs in the browser with no build step.
+`kernel/` is the source of truth for its geometry. The app imports some modules
+and carries inline copies of others.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Names are covered separately and briefly in
-[TRADEMARK.md](TRADEMARK.md); the command vocabulary is expressly released.
+MIT, see [LICENSE](LICENSE). Names are covered separately in
+[TRADEMARK.md](TRADEMARK.md), which leaves the command vocabulary free to use.

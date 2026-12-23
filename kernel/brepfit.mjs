@@ -143,6 +143,36 @@ function splitChainAtCorners(chain) {
   return out;
 }
 
+// Where a straight run meets a bend the curvature jumps, and one cubic through both
+// swings between the samples while passing near every one of them (a slot's rim,
+// 68 samples: 18 mm off its own straight side at a reported 0.0008). An open run is
+// cut at the two ends of every straight stretch in it; the pieces still meet
+// smoothly, and `mergeRecordEdgeRuns` joins them into one edge again.
+const STRAIGHT_STEPS = 3;       // fewer steps in line than this is a flat spot of a curve
+const STRAIGHT_OFF = 1e-3;      // of the tolerance: how near its neighbors' chord a point in line sits
+function splitChainAtStraights(chain, tolerance) {
+  const P = chain.points, E = chain.edges, n = P.length - 1;
+  if (chain.closed || n <= STRAIGHT_STEPS) return [chain];
+  const inLine = P.map((b, i) => {
+    if (i === 0 || i === n) return false;
+    const a = P[i - 1], c = P[i + 1], u = [0, 1, 2].map((k) => c[k] - a[k]), v = [0, 1, 2].map((k) => b[k] - a[k]), l = Math.hypot(...u);
+    return l > 0 && Math.hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]) / l <= tolerance * STRAIGHT_OFF;
+  });
+  const cuts = new Set();
+  for (let i = 1; i < n; i++) if (inLine[i] && !inLine[i - 1]) {
+    let j = i;
+    while (inLine[j + 1]) j++;
+    if (j - i + 2 >= STRAIGHT_STEPS) { cuts.add(i - 1); cuts.add(j + 1); }
+    i = j;
+  }
+  cuts.delete(0); cuts.delete(n);
+  if (!cuts.size) return [chain];
+  const out = [];
+  let s = 0;
+  for (const c of [...[...cuts].sort((x, y) => x - y), n]) { out.push({ ...chain, points: P.slice(s, c + 1), edges: E.slice(s, c), closed: false }); s = c; }
+  return out;
+}
+
 // opts: { tolerance } — the bound every fitted curve is held to, and the same
 // number the file's own model tolerance should supply.
 // Returns { ok, edges: [...], stats } where each entry is
@@ -174,7 +204,7 @@ export function fitSolidEdgeCurves(solid, opts = {}) {
   const out = [];
   let worst = 0, refused = 0, exact = 0;
   let relaxedFits = 0, worstRelaxed = 0;
-  for (const chain of chains.flatMap(splitChainAtCorners)) {
+  for (const chain of chains.flatMap(splitChainAtCorners).flatMap((c) => splitChainAtStraights(c, tolerance))) {
     // A two-point chain is a straight segment between two corners —
     // already exact, and running it through a least-squares fit would be
     // slower and no better.
@@ -600,15 +630,14 @@ export function fitFaceLoops(solid, fitted, opts = {}) {
           if (prev < min) min = prev;
           if (prev > max) max = prev;
         }
-        // Floor, not round. The shift must land the range inside the
-        // domain, and rounding sends it out: a run at min = 0.666667 with
-        // period 1 rounds to a shift of 1, putting the range at [-0.333, 0]
-        // — entirely below the rectangle — after which the clamp below
-        // squashes every point onto a single parameter, and a 3-D run
-        // arrives as a point in (u,v). Floor puts min - shift in [lo, lo + P) by
-        // construction. The epsilon keeps a min a hair below lo from wrapping
-        // a whole period to the far edge.
-        const shift = P * Math.floor((min - lo) / P + 1e-12);
+        // Of the two whole periods either side, the shift that leaves least of the
+        // range outside the domain. Rounding sends a run at min = 0.667 out to
+        // [-0.333, 0], and a floor is at the mercy of a projected minimum a hair short
+        // of the seam: a torus whose loop starts on it keeps its whole run past the far
+        // edge. Either way the clamp below squashes the run onto one parameter, and a
+        // 3-D run arrives as a point in (u,v).
+        const under = Math.floor((min - lo) / P), outside = (k) => Math.max(0, lo - (min - k * P)) + Math.max(0, max - k * P - hi);
+        const shift = P * (outside(under + 1) < outside(under) ? under + 1 : under);
         for (const q of loopUV) q[ai] = Math.min(hi, Math.max(lo, q[ai] - shift));
       }
 
@@ -636,6 +665,15 @@ export function fitFaceLoops(solid, fitted, opts = {}) {
             const fwd = samePoint3(pts[1], chain.points[1], joinTolerance);
             const rev = samePoint3(pts[1], chain.points[chain.points.length - 2], joinTolerance);
             reversed = rev && !fwd;
+            // Both ways match when the whole chain is shorter than the join
+            // tolerance (a sliver of a few microns): the nearer way is the way
+            // it runs. Decided on fixed tolerances, both faces on such an edge
+            // walked it forward, and a B-rep refuses a shared edge walked one way.
+            if (fwd && rev) {
+              const d3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]), last = pts[pts.length - 1];
+              const f = d3(pts[0], cFirst) + d3(last, cLast), r = d3(pts[0], cLast) + d3(last, cFirst);
+              reversed = f === r ? d3(pts[1], chain.points[chain.points.length - 2]) < d3(pts[1], chain.points[1]) : r < f;
+            }
           }
         }
         if (reversed) reversedCount++;
@@ -675,7 +713,15 @@ export function fitFaceLoops(solid, fitted, opts = {}) {
             continue;
           }
           const uvPts = uv.map((p) => [p[0], p[1], 0]);
-          const res = fitCurveToPoints(uvPts, { tolerance, closed: false, exactEndpoints: true });
+          let res = fitCurveToPoints(uvPts, { tolerance, closed: false, exactEndpoints: true });
+          /* A run too long and too sharply bent for any curve to follow within the bound (a
+             fitted corner patch's boundary: hundreds of samples whose parameters crowd where
+             the patch turns) is carried as the run itself, degree 1 through every sample, which
+             meets the bound exactly. */
+          if (!res.ok) {
+            const poly = polylineCurveThrough(uvPts);
+            if (poly) { res = { ok: true, curve: poly, kind: 'polyline', maxDeviation: 0 }; ringingTrims++; }
+          }
           if (!res.ok) { faceBad = res.reason; break; }
           if (res.maxDeviation > worst) worst = res.maxDeviation;
           /* A fit is judged only where it was sampled, and a trim's job is

@@ -151,7 +151,7 @@ const RENDRE_ENV_RECIPES_BY_SLUG = {
    photo-studio-sienna, empty-cell, snow-wood, disused-warehouse) and 'blank' are
    absent — a photo has no lights to recover. */
 const RENDRE_ENV_NAMES = {
-  'studio': 'Rendre Studio', 'rendre-studio': 'Rendre Studio',
+  'studio': 'Rendre Studio', 'rendre-studio': 'Rendre Studio, Bright',
   'annulus-low-contrast': 'Annulus, Low Contrast', 'backwash-cinnabar': 'Backwash, Cinnabar',
   'backwash-sodium': 'Backwash, Sodium', 'backwash-tyrian': 'Backwash, Tyrian',
   'backwash-verdigris': 'Backwash, Verdigris', 'backwash-three-pinholes': 'Backwash, Three Pinholes',

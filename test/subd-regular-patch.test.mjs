@@ -81,30 +81,40 @@ test('a face touching an extraordinary vertex is refused, and refuses to hand ou
   assert.throws(() => regularFaceStencil(cage, bad, ctx), /not regular/);
 });
 
-test('a crease anywhere in the 3x3 block disqualifies the face', () => {
+test('a crease disqualifies the face when it leaves one of its corners, and only then', () => {
+  // Refining a face reads its corners, the edges leaving them and the faces
+  // round them. An edge of the 3x3 block that touches none of the four corners
+  // is read by nothing, and the patch beside it must still be the surface.
   const cage = twiceSubdividedBox();
   const ctx = buildTopology(cage);
   const fi = firstRegularFace(cage, ctx);
   assert.ok(fi >= 0);
-  // Crease an edge of the outer ring — not one of this face's own four
-  // edges. It still changes the subdivision the stencil converges under,
-  // so it must still disqualify.
-  const block = new Set();
-  for (const v of cage.faces[fi]) for (const bf of ctx.vertexFaces[v]) block.add(bf);
-  const own = new Set(cage.faces[fi].map((v, i, arr) => `${Math.min(v, arr[(i + 1) % 4])}_${Math.max(v, arr[(i + 1) % 4])}`));
-  let creasedOuter = null;
+  const own = new Set(cage.faces[fi]);
+  const block = new Set(cage.faces[fi].flatMap((v) => ctx.vertexFaces[v]));
+  const touching = [], outer = [];
   for (const bf of block) {
     const f = cage.faces[bf];
-    for (let c = 0; c < f.length && !creasedOuter; c++) {
-      const p = f[c], q = f[(c + 1) % f.length];
-      const key = `${Math.min(p, q)}_${Math.max(p, q)}`;
-      if (!own.has(key)) creasedOuter = key;
+    for (let c = 0; c < 4; c++) {
+      const p = f[c], q = f[(c + 1) % 4];
+      (own.has(p) || own.has(q) ? touching : outer).push(`${Math.min(p, q)}_${Math.max(p, q)}`);
     }
-    if (creasedOuter) break;
   }
-  assert.ok(creasedOuter, 'fixture should contain an outer-ring edge');
-  const creased = { ...cage, creases: { [creasedOuter]: 2 } };
-  assert.equal(isRegularFace(creased, fi, buildTopology(creased)), false);
+  assert.ok(touching.length && outer.length);
+  for (const key of touching) {
+    const creased = { ...cage, creases: { [key]: 2 } };
+    assert.equal(isRegularFace(creased, fi, buildTopology(creased)), false, key);
+  }
+  for (const key of outer) {
+    const creased = { ...cage, creases: { [key]: 2 } };
+    const X = buildTopology(creased);
+    assert.equal(isRegularFace(creased, fi, X), true, key);
+    const patch = regularFaceStencil(creased, fi, X);
+    // Two real refinements under the crease: the face's children, read at
+    // their own limit positions, lie on the patch.
+    const fine = subdivideCatmullClark(subdivideCatmullClark(creased)), Y = buildTopology(fine);
+    const center = fine.faces[16 * fi][2]; // the first grandchild's far corner: (1/4, 1/4)
+    near(regularPatchPointAndPartials(patch, 0.25, 0.25).point, vertexLimitPosition(fine, center, Y), 1e-12, `outer crease ${key}`);
+  }
 });
 
 test('the stencil is 16 real points with the face at its center 2x2', () => {

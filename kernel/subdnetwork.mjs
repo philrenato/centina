@@ -463,6 +463,39 @@ function planarityResidual(pts) {
   return Math.max(...pts.map((p) => Math.abs(dot(sub(p, centre), n)))) / spread;
 }
 
+// The ring factors whose smooth surface has `ks` at every ring between the
+// two ends. A tube's vertices are regular, so its limit at a ring weighs the
+// ring before, the ring and the ring after 1 : 4 : 1 along the tube (the cubic
+// B-spline mask); the ends stay as given, since the joint is bridged to them.
+// Solved by the tridiagonal sweep, and never under a tenth of what was asked.
+export function smoothedRingFactors(ks) {
+  const n = ks.length;
+  if (n < 3) return ks.slice();
+  const c = new Array(n).fill(0), d = new Array(n).fill(0);
+  for (let i = 1; i < n - 1; i++) {
+    const rhs = 6 * ks[i] - (i === 1 ? ks[0] : 0) - (i === n - 2 ? ks[n - 1] : 0);
+    const m = 4 - (i > 1 ? c[i - 1] : 0);
+    c[i] = 1 / m;
+    d[i] = (rhs - (i > 1 ? d[i - 1] : 0)) / m;
+  }
+  const out = ks.slice();
+  for (let i = n - 2; i > 0; i--) out[i] = d[i] - (i < n - 2 ? c[i] * out[i + 1] : 0);
+  for (let i = 1; i < n - 1; i++) out[i] = Math.max(0.1 * ks[i], out[i]);
+  return out;
+}
+
+// The end ring's factor whose smooth surface has `k` there when the next two
+// rings in are asked `k1` and `k2`. At a hull joint a rim vertex's limit takes
+// PIPE_NETWORK_RIM_PULL of the first ring in (measured on lattice joints of
+// three to eight arms), so a tube thinning away from its joint draws the rim
+// in with it.
+export const PIPE_NETWORK_RIM_PULL = 0.11;
+export function smoothedEndFactor(k, k1, k2) {
+  let x = k;
+  for (let i = 0; i < 4; i++) x = k + PIPE_NETWORK_RIM_PULL * (x - Math.max(0.1 * k1, (6 * k1 - x - k2) / 4));
+  return Math.max(0.1 * k, x);
+}
+
 // Builds the network.
 //
 //   radius, facets, segments, crease — passed straight through to
@@ -489,6 +522,19 @@ function planarityResidual(pts) {
 //     joined stroke reads each station's factor from the stroke it lies on,
 //     by the nearest point; a junction takes each arm's factor where it meets
 //     the junction, for the pull-back and for the rim the hub bridges.
+//   radiusAlongTube — the factor functions describe the finished tube (a
+//     lattice strut thicker at its joints): t runs over the tube left between
+//     its two joints, not over the rail, and every ring between the two is
+//     set so that the smooth surface, rather than the cage, has the factor
+//     there (smoothedRingFactors).
+//   fitShareByRail — with endScaleFloors, the share of each rail's length (0..1)
+//     its radius is fitted in; the swelling has the whole of it. A lattice
+//     that made room for its joints keeps the radii it had without, and a
+//     swollen end comes up to the factor asked of the shared radius, not of
+//     a thinned one.
+//   endScaleFloors — one [start, end] per rail, or null: with fitRadius, the
+//     factor an end may be brought down to before the rail itself is thinned.
+//     A flared joint gives up its flare first and the strut keeps its radius.
 //
 // Returns { ok: true, cages, junctions, junctionCounts, ... } or
 // { ok: false, reason } for a refusal the user can act on.
@@ -539,6 +585,8 @@ export function subdPipeNetwork(rails, opts = {}) {
   const buildTube = (curve, cs, ce, rr = radius, radiusScale = null) => subdPipeCage(curve, { radius: rr, facets, segments, capStart: cs, capEnd: ce, crease, ...sectionOpts(rr), ...(radiusScale ? { radiusScale } : {}) });
   const byRail = Array.isArray(opts.radiusScaleByRail) && opts.radiusScaleByRail.some((f) => typeof f === 'function')
     ? rails.map((_, i) => (typeof opts.radiusScaleByRail[i] === 'function' ? opts.radiusScaleByRail[i] : null)) : null;
+  const endFloors = byRail && Array.isArray(opts.endScaleFloors) ? opts.endScaleFloors : null;
+  const fitShare = endFloors && Array.isArray(opts.fitShareByRail) ? opts.fitShareByRail : null;
   // The factor at a point near rail i's own curve.
   const factorOnRail = (i, point) => {
     const c = rails[i], [u0, u1] = domainOf(c);
@@ -578,6 +626,7 @@ export function subdPipeNetwork(rails, opts = {}) {
   for (const comp of det.components) {
     const built = buildComponent(comp, det, {
       radius, facets, segments, capStart, capEnd, crease, junctionCrease, hubInsetFraction, tolerance, buildTube, junction, fitRadius: !!opts.fitRadius, railSafe, factorAt,
+      rails, byRail: opts.radiusAlongTube ? byRail : null, endFloors, fitShare, pieceCount: opts.radiusAlongTube ? det.railSources.reduce((m, i) => m.set(i, (m.get(i) || 0) + 1), new Map()) : null,
     });
     if (!built.ok) return built;
     cages.push(built.cage);
@@ -605,6 +654,9 @@ function buildComponent(comp, det, cfg) {
   const localOf = new Map();
   comp.rails.forEach((ri, k) => localOf.set(ri, k));
   const work = comp.rails.map((ri) => ({ curve: det.rails[ri], sources: [det.railSources[ri]] }));
+  // The one whole rail a tube is cut from, or null where it is a piece of one
+  // or several joined: those read each station's factor by the nearest point.
+  const ownRail = (w) => (cfg.byRail && w.sources.length === 1 && cfg.pieceCount.get(w.sources[0]) === 1 ? w.sources[0] : null);
   let junctions = comp.junctions.map((ji) => ({
     point: det.junctions[ji].point,
     arms: det.junctions[ji].arms.map((a) => ({ rail: localOf.get(a.rail), end: a.end })),
@@ -721,14 +773,44 @@ function buildComponent(comp, det, cfg) {
     const [uMin, uMax] = domainOf(w.curve);
     return buildArcLengthTable(w.curve, uMin, uMax).total;
   });
+  const fitLengths = work.map((w, li) => lengths[li] * (w && cfg.fitShare && ownRail(w) != null ? cfg.fitShare[ownRail(w)] ?? 1 : 1));
   const r = work.map((w) => (w && cfg.railSafe ? Math.min(radius, ...w.sources.map((i) => cfg.railSafe[i])) : radius));
   // Each tube end's radius over its rail's: 1 without radiusScaleByRail. A
   // junction reads its arms' radii as rAt, so a stroke drawn fat where it
   // meets the junction is pulled back, and bridged, at that radius.
   const es = work.map((w) => (w && cfg.factorAt
-    ? { start: cfg.factorAt(w.sources, endPointOf(w.curve, 'start')), end: cfg.factorAt(w.sources, endPointOf(w.curve, 'end')) }
+    ? ownRail(w) != null ? (cfg.byRail[ownRail(w)] ? { start: cfg.byRail[ownRail(w)](0), end: cfg.byRail[ownRail(w)](1) } : { start: 1, end: 1 }) : { start: cfg.factorAt(w.sources, endPointOf(w.curve, 'start')), end: cfg.factorAt(w.sources, endPointOf(w.curve, 'end')) }
     : { start: 1, end: 1 }));
   const rAt = (arm) => r[arm.rail] * es[arm.rail][arm.end];
+  // Ends that swell are set for the smooth surface too (smoothedEndFactor).
+  // `es` carries the cage's factor from here on, `asked` the surface's.
+  const asked = es.map((e) => ({ ...e }));
+  if (cfg.byRail) work.forEach((w, li) => {
+    const own = w ? ownRail(w) : null;
+    if (own == null || !cfg.byRail[own]) return;
+    const f = cfg.byRail[own], next = 1 / cfg.segments;
+    es[li] = { start: smoothedEndFactor(f(0), f(next), cfg.segments < 3 ? f(1) : f(2 * next)), end: smoothedEndFactor(f(1), f(1 - next), cfg.segments < 3 ? f(0) : f(1 - 2 * next)) };
+  });
+  const esAsked = es.map((e) => ({ ...e }));
+  // Each end's floor, from the rail whose own end lies there (a chain of rails
+  // joined end to end has one at each of its two ends).
+  const floorAt = (w, which) => {
+    const own = ownRail(w);
+    if (own != null) return cfg.endFloors[own] ? cfg.endFloors[own][which === 'start' ? 0 : 1] : null;
+    const p = endPointOf(w.curve, which);
+    for (const i of w.sources) {
+      if (!cfg.endFloors[i]) continue;
+      for (const e of ['start', 'end']) if (length(sub(endPointOf(cfg.rails[i], e), p)) <= tolerance) return cfg.endFloors[i][e === 'start' ? 0 : 1];
+    }
+    return null;
+  };
+  const floors = work.map((w, li) => (w && cfg.endFloors ? { start: Math.min(floorAt(w, 'start') ?? Infinity, es[li].start), end: Math.min(floorAt(w, 'end') ?? Infinity, es[li].end) } : null));
+  // What each end may swell to: asked, less what a clearance round took. With
+  // fitShareByRail that is asked of the shared radius, so an end of a thinned
+  // rail swells by more.
+  const fullR = r.slice();
+  const esCap = es.map((e, li) => (cfg.fitShare && floors[li] ? Object.fromEntries(['start', 'end'].map((q) => [q, e[q] > floors[li][q] * (1 + 1e-9) ? Infinity : e[q]])) : { ...e }));
+  const swollen = (li) => Object.fromEntries(['start', 'end'].map((q) => [q, Math.min(esCap[li][q], Number.isFinite(esCap[li][q]) && !cfg.fitShare ? Infinity : esAsked[li][q] * (esAsked[li][q] > floors[li][q] * (1 + 1e-9) ? fullR[li] / r[li] : 1))]));
   // A hull joint's per-arm pull-backs, solved together: each clears its
   // pairs, and each rim lies behind every other rim's plane (d_a >= d_b cos +
   // r_b sin, with a twentieth of a radius to spare), so every rim is a facet
@@ -795,7 +877,7 @@ function buildComponent(comp, det, cfg) {
       work.forEach((w, li) => {
         if (!w) return;
         const ends = endsNow(li).sort((x, y) => y.e - x.e);
-        const need = ends.reduce((t, x) => t + x.e, 0), room = PIPE_NETWORK_FIT_HEADROOM * lengths[li];
+        const need = ends.reduce((t, x) => t + x.e, 0), room = PIPE_NETWORK_FIT_HEADROOM * fitLengths[li];
         if (!(need > room * (1 + 1e-9))) return;
         // One joint per rail per pass, each read fresh: thinning one end's
         // joint thins this rail too, which can shorten the other end.
@@ -817,7 +899,7 @@ function buildComponent(comp, det, cfg) {
       work.forEach((w, li) => {
         if (!w) return;
         const need = ins[li].start + ins[li].end;
-        const room = PIPE_NETWORK_FIT_HEADROOM * lengths[li];
+        const room = PIPE_NETWORK_FIT_HEADROOM * fitLengths[li];
         if (!(need > room)) return;
         const k = room / need;
         for (const info of endJunctions[li]) {
@@ -848,6 +930,52 @@ function buildComponent(comp, det, cfg) {
     }
     if (!settled) for (let li = 0; li < r.length; li++) r[li] = before[li];
     settleRadii();
+  };
+  // Joints that swell, over rails already fitted as if none did (so no strut
+  // is thinner for its joints being fatter); `bare` is the pull-back of that
+  // fit. Where the swelling leaves a rail no tube between its joints, the arms
+  // holding its ends back give up as much as it lacks: each end's pull-back
+  // is brought toward its bare one by the same share. Swelling only ever goes
+  // down, and at none the bare fit stands.
+  const fitSwelling = (bare) => {
+    const bareRadius = (arm) => r[arm.rail] * floors[arm.rail][arm.end];
+    const lower = (arm, to) => { es[arm.rail][arm.end] = Math.max(floors[arm.rail][arm.end], Math.min(es[arm.rail][arm.end], to)); };
+    for (let pass = 0; pass < 200; pass++) {
+      // A joint with no swelling left needs no more than its bare pull-back.
+      for (const info of junctionInfo) if (info.arms.every((arm) => rAt(arm) <= bareRadius(arm) * (1 + 1e-9))) info.factor = info.bareFactor;
+      const ins = insetFor();
+      let over = false;
+      work.forEach((w, li) => {
+        if (!w) return;
+        const need = ins[li].start + ins[li].end, need0 = bare[li].start + bare[li].end;
+        // A rail the bare fit left a hair over its room keeps that fit.
+        const room = Math.max(PIPE_NETWORK_FIT_HEADROOM * lengths[li], need0);
+        if (!(need > room * (1 + 1e-9))) return;
+        over = true;
+        const share = need > need0 ? Math.max(0, (room - need0) / (need - need0)) : 0;
+        for (const info of railJunctions[li]) info.arms.forEach((arm, a) => {
+          if (arm.rail !== li) return;
+          const target = bare[li][arm.end] + share * (ins[li][arm.end] - bare[li][arm.end]);
+          if (info.pair) {
+            const scale = info.factor / info.baseFactor;
+            info.arms.forEach((other, b) => {
+              if (b === a) return;
+              const cap = target / (scale * info.pair[a][b]);
+              lower(arm, cap / r[arm.rail]); lower(other, cap / r[other.rail]);
+            });
+            info.armD = armBase(info);
+            // Held past every pair by the facet coupling: the whole joint.
+            if (armInset(info, a) > target * (1 + 1e-9)) for (const o of info.arms) {
+              const f = floors[o.rail][o.end];
+              lower(o, f + (es[o.rail][o.end] - f) * (pass < 50 ? Math.max(0.5, share) : 0));
+            }
+          } else for (const o of info.arms) lower(o, (target / info.factor) / r[o.rail]);
+        });
+      });
+      if (!over) return;
+    }
+    for (let li = 0; li < es.length; li++) if (floors[li]) Object.assign(es[li], floors[li]);
+    for (const info of junctionInfo) info.factor = info.bareFactor;
   };
   // Trim. A rail shorter than the insets its own two junctions demand
   // has no tube left in the middle — refused by name, with the numbers.
@@ -886,15 +1014,43 @@ function buildComponent(comp, det, cfg) {
     }
     return true;
   };
+  // A joint its swelling keeps from closing gives up half of it, then all.
+  // True when there was any to give up.
+  const deflate = (info) => {
+    if (!cfg.endFloors) return false;
+    const fat = info.arms.filter((arm) => floors[arm.rail] && es[arm.rail][arm.end] > floors[arm.rail][arm.end] * (1 + 1e-9));
+    if (!fat.length) return false;
+    const keep = info.deflated ? 0 : 0.5;
+    info.deflated = true;
+    for (const arm of info.arms) { const f = floors[arm.rail][arm.end]; esCap[arm.rail][arm.end] = f + (es[arm.rail][arm.end] - f) * keep; }
+    return true;
+  };
   for (let clearRound = 0; ; clearRound++) {
   for (const info of junctionInfo) { info.factor = info.baseFactor; info.viaPorts = false; }
-  let trimmed;
+  // With joints that swell, the rounds run twice: bare, which settles every
+  // rail's radius, then swollen over those radii.
+  let trimmed, bare = null;
+  if (cfg.endFloors) for (let li = 0; li < es.length; li++) if (floors[li]) Object.assign(es[li], floors[li]);
   for (let round = 0; ; round++) {
-    if (cfg.fitRadius) fitRadii();
+    if (bare) fitSwelling(bare);
+    else if (cfg.fitRadius) fitRadii();
     trimmed = trimAll(insetFor());
     for (const t of trimmed) if (t && t.fail) return { ok: false, reason: t.fail };
     const tight = junctionInfo.filter((info) => info.spatial && !rimClear(info, trimmed));
+    if (bare && tight.length && round >= PIPE_NETWORK_HULL_ROUNDS && tight.map(deflate).some(Boolean)) {
+      for (const info of junctionInfo) info.factor = info.bareFactor;
+      for (let li = 0; li < es.length; li++) if (floors[li]) Object.assign(es[li], swollen(li));
+      round = -1;
+      continue;
+    }
     if (!tight.length || round >= PIPE_NETWORK_HULL_ROUNDS) {
+      if (cfg.endFloors && cfg.fitRadius && !bare) {
+        for (const info of junctionInfo) info.bareFactor = info.factor;
+        bare = insetFor();
+        for (let li = 0; li < es.length; li++) if (floors[li]) Object.assign(es[li], swollen(li));
+        round = -1;
+        continue;
+      }
       // A junction whose own rims still are not all facets is closed through
       // ports: rings square to each arm's end direction at the junction's
       // first pull-back, which are facets by construction, each joined to its
@@ -912,7 +1068,7 @@ function buildComponent(comp, det, cfg) {
 
   const cage = { vertices: [], faces: [], creases: {} };
   const rims = work.map(() => null);
-  const tubeFaces = work.map(() => null);
+  const tubeFaces = work.map(() => null), tubeFirst = work.map(() => null);
   let freeEndCount = 0;
   const sources = new Set();
   let railCount = 0;
@@ -927,7 +1083,28 @@ function buildComponent(comp, det, cfg) {
     // A junction-facing end ring takes that end's factor exactly, so the rim
     // the hub bridges is the one the pull-back was measured for; every other
     // station reads the stroke it lies on.
-    const scaleOf = cfg.factorAt ? (frame, i, n) => {
+    const own = ownRail(work[li]);
+    let smoothed = null;
+    const scaleOf = cfg.byRail ? (frame, i, n) => {
+      if (!smoothed) {
+        // Where a joint gave up part of its swelling, the tube's own rise
+        // toward that end comes down with it.
+        const at = (t) => {
+          const k = own != null ? (cfg.byRail[own] ? cfg.byRail[own](t) : 1) : null;
+          if (k == null) return null;
+          const f = floors[li];
+          if (!f) return k;
+          const side = t < 0.5 ? 'start' : t > 0.5 ? 'end' : null;
+          if (!side || !(esAsked[li][side] > f[side])) return k;
+          const base = f.start + (f.end - f.start) * t;
+          return base + (k - base) * (es[li][side] - f[side]) / (esAsked[li][side] - f[side]);
+        };
+        smoothed = { at, ks: [] };
+        for (let q = 0; q < n; q++) smoothed.ks.push(q === 0 ? es[li].start : q === n - 1 ? es[li].end : at(q / (n - 1)));
+        if (own != null) smoothed.ks = smoothedRingFactors(smoothed.ks);
+      }
+      return smoothed.ks[i] ?? cfg.factorAt(work[li].sources, frame.origin);
+    } : cfg.factorAt ? (frame, i, n) => {
       if (i === 0 && atJunction[li].start) return es[li].start;
       if (i === n - 1 && atJunction[li].end) return es[li].end;
       return cfg.factorAt(work[li].sources, frame.origin);
@@ -938,6 +1115,7 @@ function buildComponent(comp, det, cfg) {
     const f0 = cage.faces.length;
     const offset = mergeCage(cage, tube);
     tubeFaces[li] = [f0, cage.faces.length];
+    tubeFirst[li] = offset;
     // Each rim listed in the direction its own tube's faces walk it, which is
     // what the hull junction winds against.
     const walked = (rim) => {
@@ -956,6 +1134,7 @@ function buildComponent(comp, det, cfg) {
   // index recorded above stays valid across all of them.
   let current = cage;
   const hubs = [];
+  let deflated = false;
   for (const info of junctionInfo) {
     const armRims = info.arms.map((arm) => rims[arm.rail][arm.end]);
     if (armRims.some((r) => !r || r.length === 0)) {
@@ -992,6 +1171,7 @@ function buildComponent(comp, det, cfg) {
         res = bridgeClosedRimsHub(current, armRims, { creaseWeight: junctionCrease });
       }
     } catch (err) {
+      if (deflate(info)) { deflated = true; break; }
       // The construction's own message stays in `detail`; the reason is the
       // one a user can act on.
       return { ok: false, reason: `a ${info.arity}-arm joint will not weld; lower the radius`, detail: err.message, junctionPoint: info.point };
@@ -999,6 +1179,8 @@ function buildComponent(comp, det, cfg) {
     current = res.cage;
     hubs.push({ point: info.point, arity: info.arity, inset: info.inset, armAngle: info.armAngle, spatial: !!info.spatial, faceIndices: res.hubFaceIndices, poleIndices: res.poleIndices });
   }
+
+  if (deflated) continue;
 
   // Clearance. Thin only the tubes a crossing touches, then rebuild.
   const crossings = cfg.fitRadius ? cageCrossingFacePairs(current) : [];
@@ -1012,7 +1194,13 @@ function buildComponent(comp, det, cfg) {
       if (k != null) for (const arm of junctionInfo[k].arms) thin.add(arm.rail);
       else { const li = railOf(f); if (li >= 0) thin.add(li); }
     }
-    for (const li of thin) r[li] *= PIPE_NETWORK_CLEAR_THIN;
+    // Ends give up their swelling before any tube its radius, and those
+    // rounds are not counted: swelling runs out.
+    const fat = [...thin].filter((li) => floors[li] && ['start', 'end'].some((end) => es[li][end] > floors[li][end] * (1 + 1e-9)));
+    if (fat.length) {
+      for (const li of fat) for (const end of ['start', 'end']) esCap[li][end] = Math.max(floors[li][end], es[li][end] * PIPE_NETWORK_CLEAR_THIN);
+      clearRound--;
+    } else for (const li of thin) r[li] *= PIPE_NETWORK_CLEAR_THIN;
     continue;
   }
 
@@ -1026,6 +1214,14 @@ function buildComponent(comp, det, cfg) {
       railCount,
       junctions: hubs.map((h) => ({ point: h.point, arity: h.arity, inset: h.inset, armAngle: h.armAngle, spatial: h.spatial })),
       radii: (() => { const live = r.filter((_, li) => work[li]); return { asked: radius, min: Math.min(...live), max: Math.max(...live), thinned: live.filter((x) => x < radius).length }; })(),
+      // The tubes as built (only with endScaleFloors).
+      ...(cfg.endFloors ? { ends: (() => {
+        // Each whole rail's tube: its first vertex (rings first, in order),
+        // the radius it was built at and the radius at its two ends.
+        const tubes = [];
+        for (let li = 0; li < work.length; li++) if (work[li] && ownRail(work[li]) != null) tubes.push({ rail: ownRail(work[li]), first: tubeFirst[li], radius: r[li], ends: ['start', 'end'].map((e) => r[li] * es[li][e] * asked[li][e] / esAsked[li][e]) });
+        return { tubes };
+      })() } : {}),
       crossings: crossings.length, meanRadius: (() => { const live = r.filter((_, li) => work[li]); return live.reduce((a, b) => a + b, 0) / live.length; })(),
       hubs,
       freeEndCount,

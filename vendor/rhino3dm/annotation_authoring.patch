@@ -1,0 +1,125 @@
+--- a/src/bindings/bnd_annotationbase.cpp
++++ b/src/bindings/bnd_annotationbase.cpp
+@@ -272,8 +272,19 @@
+ #else
+   return emscripten::val::null();
+ #endif
++}
++
++double BND_DimLinear::Measurement() const
++{
++  return m_dimLinear->Measurement();
+ }
+ 
++std::wstring BND_DimLinear::UserText() const
++{
++  const wchar_t* t = m_dimLinear->UserText();
++  return t ? std::wstring(t) : std::wstring();
++}
++
+ BND_DICT BND_DimLinear::GetDisplayLines(const BND_DimensionStyle& dimstyle)
+ {
+ #if defined(ON_PYTHON_COMPILE)
+@@ -721,6 +732,8 @@
+ 
+   class_<BND_DimLinear, base<BND_Dimension>>("DimLinear")
+     .property("points", &BND_DimLinear::GetPoints)
++    .property("measurement", &BND_DimLinear::Measurement)
++    .property("userText", &BND_DimLinear::UserText)
+     .function("getDisplayLines", &BND_DimLinear::GetDisplayLines, allow_raw_pointers())
+     ;
+ 
+--- a/src/bindings/bnd_annotationbase.h
++++ b/src/bindings/bnd_annotationbase.h
+@@ -147,6 +147,8 @@
+   BND_DimLinear(ON_DimLinear* dimLinear, const ON_ModelComponentReference* compref);
+   BND_DICT GetPoints() const;
+   BND_DICT GetDisplayLines(const BND_DimensionStyle& dimStyle);
++  double Measurement() const;
++  std::wstring UserText() const;
+ };
+ 
+ class BND_DimAngular : public BND_Dimension
+--- a/src/bindings/bnd_extensions.cpp
++++ b/src/bindings/bnd_extensions.cpp
+@@ -573,6 +573,54 @@
+ {
+   ON_TextDot dot(location, text.c_str(), nullptr);
+   ON_UUID rc = Internal_ONX_Model_AddModelGeometry(m_model.get(), &dot, attributes);
++  return ON_UUID_to_Binding(rc);
++}
++
++// Writes an aligned linear dimension. The dimension needs a dimension style that
++// is stored in the file: the system Default style is not written with a model,
++// so a dimension pointing at it would reference nothing when Rhino opens it. One
++// style, "Unreason dimension", is created on first use from the system Default
++// with its sizes scaled so the text is `textHeight` model units tall, and reused
++// by every later dimension. userText empty keeps the measured value.
++BND_UUID BND_ONXModel_ObjectTable::AddLinearDimension(const ON_3dPoint& p0, const ON_3dPoint& p1, const ON_3dPoint& dimLinePoint, const ON_3dVector& planeNormal, std::wstring userText, double textHeight, const BND_3dmObjectAttributes* attributes)
++{
++  static const wchar_t* kStyleName = L"Unreason dimension";
++  ON_ModelComponentReference styleRef = m_model->DimensionStyleFromName(kStyleName);
++  const ON_DimStyle* style = ON_DimStyle::Cast(styleRef.ModelComponent());
++  if (nullptr == style)
++  {
++    ON_DimStyle ds(ON_DimStyle::Default);
++    ds.ClearModelComponentAttributes(ON_ModelComponent::Attributes::AllAttributes);
++    ds.SetName(kStyleName);
++    ds.SetId();
++    double th = (textHeight > 0.0) ? textHeight : 1.0;
++    double k = th / ON_DimStyle::Default.TextHeight();
++    ds.SetTextHeight(th);
++    ds.SetArrowSize(ON_DimStyle::Default.ArrowSize() * k);
++    ds.SetExtExtension(ON_DimStyle::Default.ExtExtension() * k);
++    ds.SetExtOffset(ON_DimStyle::Default.ExtOffset() * k);
++    ds.SetTextGap(ON_DimStyle::Default.TextGap() * k);
++    ds.SetUnitSystem(m_model->m_settings.m_ModelUnitsAndTolerances.m_unit_system.UnitSystem());
++    styleRef = m_model->AddModelComponent(ds);
++    style = ON_DimStyle::Cast(styleRef.ModelComponent());
++    if (nullptr == style)
++      return ON_UUID_to_Binding(ON_nil_uuid);
++  }
++
++  ON_3dVector x = p1 - p0;
++  ON_3dVector z = planeNormal;
++  if (!x.Unitize() || !z.Unitize())
++    return ON_UUID_to_Binding(ON_nil_uuid);
++  ON_3dVector y = ON_CrossProduct(z, x);
++  if (!y.Unitize())
++    return ON_UUID_to_Binding(ON_nil_uuid);
++  ON_Plane plane(p0, x, y);
++  ON_DimLinear dim;
++  if (!dim.Create(ON::AnnotationType::Aligned, style->Id(), plane, ON_Annotation::GetDefaultHorizontal(plane), p0, p1, dimLinePoint))
++    return ON_UUID_to_Binding(ON_nil_uuid);
++  if (!userText.empty())
++    dim.SetUserText(userText.c_str());
++  ON_UUID rc = Internal_ONX_Model_AddModelGeometry(m_model.get(), &dim, attributes);
+   return ON_UUID_to_Binding(rc);
+ }
+ 
+@@ -1805,6 +1853,7 @@
+     .def("AddSphere", &BND_ONXModel_ObjectTable::AddSphere, py::arg("sphere"), py::arg("attributes") = nullptr)
+     .def("AddCurve", &BND_ONXModel_ObjectTable::AddCurve, py::arg("curve"), py::arg("attributes")=nullptr)
+     .def("AddTextDot", &BND_ONXModel_ObjectTable::AddTextDot, py::arg("text"), py::arg("location"), py::arg("attributes")=nullptr)
++    .def("AddLinearDimension", &BND_ONXModel_ObjectTable::AddLinearDimension, py::arg("p0"), py::arg("p1"), py::arg("dim_line_point"), py::arg("plane_normal"), py::arg("user_text"), py::arg("text_height"), py::arg("attributes")=nullptr)
+     .def("AddSurface", &BND_ONXModel_ObjectTable::AddSurface, py::arg("surface"), py::arg("attributes")=nullptr)
+     .def("AddExtrusion", &BND_ONXModel_ObjectTable::AddExtrusion, py::arg("extrusion"), py::arg("attributes")=nullptr)
+     .def("AddMesh", &BND_ONXModel_ObjectTable::AddMesh, py::arg("mesh"), py::arg("attributes")=nullptr)
+@@ -2165,6 +2214,7 @@
+     .function("addSphere", &BND_ONXModel_ObjectTable::AddSphere, allow_raw_pointers())
+     .function("addCurve", &BND_ONXModel_ObjectTable::AddCurve, allow_raw_pointers())
+     .function("addTextDot", &BND_ONXModel_ObjectTable::AddTextDot, allow_raw_pointers())
++    .function("addLinearDimension", &BND_ONXModel_ObjectTable::AddLinearDimension, allow_raw_pointers())
+     .function("addSurface", &BND_ONXModel_ObjectTable::AddSurface, allow_raw_pointers())
+     .function("addExtrusion", &BND_ONXModel_ObjectTable::AddExtrusion, allow_raw_pointers())
+     .function("addMesh", &BND_ONXModel_ObjectTable::AddMesh, allow_raw_pointers())
+--- a/src/bindings/bnd_extensions.h
++++ b/src/bindings/bnd_extensions.h
+@@ -63,6 +63,7 @@
+   BND_UUID AddSphere(const class BND_Sphere& sphere, const class BND_3dmObjectAttributes* attributes);
+   BND_UUID AddCurve(const class BND_Curve* curve, const class BND_3dmObjectAttributes* attributes);
+   BND_UUID AddTextDot(std::wstring text, const ON_3dPoint& location, const class BND_3dmObjectAttributes* attributes);
++  BND_UUID AddLinearDimension(const ON_3dPoint& p0, const ON_3dPoint& p1, const ON_3dPoint& dimLinePoint, const ON_3dVector& planeNormal, std::wstring userText, double textHeight, const class BND_3dmObjectAttributes* attributes);
+   //Guid AddTextDot3(Geometry.TextDot dot)
+   //Guid AddTextDot4(Geometry.TextDot dot, DocObjects.ObjectAttributes attributes)
+   BND_UUID AddInstanceObject1(const class BND_InstanceReferenceGeometry* instanceReference);

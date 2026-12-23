@@ -72,7 +72,7 @@
 //   all and is refused, by name, rather than returned as a smooth cage.
 
 import { subdivideCatmullClark, buildTopology, edgeKey, creaseWeight } from './subd.mjs';
-import { vertexLimitPosition } from './subdlimit.mjs';
+import { limitPositionAt } from './subdlimit.mjs';
 import { add, sub, scale, dot } from './vec3.mjs';
 
 // Shared small parts
@@ -1101,34 +1101,32 @@ export function collapsePolychord(cage, chord, opts = {}) {
 
 // Shape: limit-position refit and the chord ranking
 
-// A vertex whose limit position vertexLimitPosition can speak for: that
-// function carries the smooth interior mask only, so a boundary or creased
-// vertex is held still rather than refitted against a mask that does not
-// describe it.
-function smoothInteriorVertices(cage, topo) {
-  const out = [];
-  for (let v = 0; v < cage.vertices.length; v++) {
-    const edges = topo.vertexEdges[v];
-    if (!edges.length) continue;
-    let ok = true;
-    for (const e of edges) {
-      if (e.faces.length !== 2) { ok = false; break; }
-      if (creaseWeight(cage, e.v0, e.v1) > 0) { ok = false; break; }
-    }
-    if (ok) out.push(v);
-  }
-  return out;
-}
-
-// The puff's own technique (kernel/puff.mjs), generalized: move control points
-// until their limit positions land on a target. Each pass is a correction, not
-// a search. The best iterate is kept, so a target the cage cannot reach leaves
-// the cage no worse than the pass that got closest.
+// Move control points until their limit positions land on a target. Each pass
+// is a correction, not a search: a point moves by what its limit still misses.
+// Every rule gives a point a positive share of its own limit (n/(n + 5) where
+// it is smooth, 4/6 on a rim or a crease, all of it at a corner), so the
+// correction converges for every kind of vertex, and every vertex with a
+// target is moved. The best iterate is kept, so a target the cage cannot reach
+// leaves the cage no worse than the pass that got closest.
+//
+//   targets[v]   where vertex v's limit should stand, or nothing to leave it.
+//   maxError     the largest miss over every target, null when none could be
+//                measured: a cage with no target met is not a perfect fit.
+//   skipped      the targeted vertices the error does not cover: they belong
+//                to no face, or their target is not a point.
 export function refitCageToLimitTargets(cage, targets, opts = {}) {
   const passes = opts.passes ?? 12;
   const topo = buildTopology(cage);
-  const movable = smoothInteriorVertices(cage, topo).filter((v) => targets[v]);
+  const movable = [];
+  const skipped = [];
+  for (let v = 0; v < cage.vertices.length; v++) {
+    const t = targets[v];
+    if (!t) continue;
+    if (topo.vertexEdges[v].length && [0, 1, 2].every((k) => Number.isFinite(t[k]))) movable.push(v);
+    else skipped.push(v);
+  }
   let cur = cage.vertices.map((v) => v.slice());
+  if (!movable.length) return { vertices: cur, maxError: null, movedCount: 0, skipped };
   let best = cur;
   let bestError = Infinity;
   for (let p = 0; p <= passes; p++) {
@@ -1137,7 +1135,7 @@ export function refitCageToLimitTargets(cage, targets, opts = {}) {
     let err = 0;
     const next = cur.map((v) => v.slice());
     for (const i of movable) {
-      const L = vertexLimitPosition(work, i, ctx);
+      const L = limitPositionAt(work, i, ctx);
       const d = sub(targets[i], L);
       const m = Math.sqrt(dot(d, d));
       if (m > err) err = m;
@@ -1147,7 +1145,7 @@ export function refitCageToLimitTargets(cage, targets, opts = {}) {
     if (p === passes) break;
     cur = next;
   }
-  return { vertices: best, maxError: bestError, movedCount: movable.length };
+  return { vertices: best, maxError: Number.isFinite(bestError) ? bestError : null, movedCount: movable.length, skipped };
 }
 
 // Limit drift at the surviving vertices — the ranking metric, and a proxy: it
@@ -1160,7 +1158,7 @@ export function polychordDrift(cage, chord, opts = {}) {
   const res = collapsePolychord(cage, chord, opts);
   if (!res.ok) return { ok: false, ...res };
   const beforeTopo = buildTopology(cage);
-  const beforeLimit = cage.vertices.map((_, i) => vertexLimitPosition(cage, i, beforeTopo));
+  const beforeLimit = cage.vertices.map((_, i) => limitPositionAt(cage, i, beforeTopo));
   const afterTopo = buildTopology(res.cage);
   const extent = cageExtent(cage);
   let worst = 0;
@@ -1171,7 +1169,7 @@ export function polychordDrift(cage, chord, opts = {}) {
     let want = ZERO.slice();
     for (const s of src) want = add(want, beforeLimit[s]);
     want = scale(want, 1 / src.length);
-    const got = vertexLimitPosition(res.cage, i, afterTopo);
+    const got = limitPositionAt(res.cage, i, afterTopo);
     const d = sub(got, want);
     const m = Math.sqrt(dot(d, d));
     if (m > worst) worst = m;
@@ -1281,7 +1279,7 @@ export function *simplifySubDSteps(cage, opts = {}) {
     if (opts.refit !== false) {
       yield { stage: 'refit', done: 0, total: 1, step: i };
       const beforeTopo = buildTopology(cur);
-      const beforeLimit = cur.vertices.map((_, k) => vertexLimitPosition(cur, k, beforeTopo));
+      const beforeLimit = cur.vertices.map((_, k) => limitPositionAt(cur, k, beforeTopo));
       const targets = res.vertexSources.map((src) => {
         let want = ZERO.slice();
         for (const s of src) want = add(want, beforeLimit[s]);
@@ -1289,7 +1287,7 @@ export function *simplifySubDSteps(cage, opts = {}) {
       });
       const fit = refitCageToLimitTargets(next, targets, opts);
       next = { vertices: fit.vertices, faces: next.faces, creases: next.creases };
-      drift = fit.maxError / cageExtent(cur);
+      drift = fit.maxError === null ? null : fit.maxError / cageExtent(cur);
     }
     steps.push({ tier: 'polychord', chord: pick.chord.id, removedFaces: pick.chord.length, faces: next.faces.length, drift });
     cur = next;
@@ -1299,13 +1297,14 @@ export function *simplifySubDSteps(cage, opts = {}) {
     return lastRefusal || refuse('NO_CHORD', 'This cage has no strip of quads that can be removed.');
   }
   const check = checkSimplifyInvariants(cage, cur);
-  const drift = steps.filter((s) => s.tier === 'polychord').reduce((m, s) => Math.max(m, s.drift), 0);
+  const drifts = steps.filter((s) => s.tier === 'polychord').map((s) => s.drift);
+  const within = drifts.includes(null) ? '' : `, limit surface within ${(Math.max(...drifts) * 100).toFixed(2)}% at its points`;
   return {
     ok: true,
     tier: 'polychord',
     cage: cur,
     steps,
     invariants: check,
-    message: `${cage.faces.length} → ${cur.faces.length} faces, limit surface within ${(drift * 100).toFixed(2)}% everywhere`,
+    message: `${cage.faces.length} → ${cur.faces.length} faces${within}`,
   };
 }

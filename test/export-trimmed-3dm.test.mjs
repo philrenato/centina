@@ -11,6 +11,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { exportDocument, trimmedSurfaceToRhinoBrep } from '../io3dm.mjs';
+import { extrude, makeCircle } from '../kernel/primitives.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -88,4 +89,45 @@ test('an unbuildable trim is named, not silently dropped', () => {
   });
   assert.equal(skipped.length, 1);
   assert.match(skipped[0].kind, /trimmed surface/);
+});
+
+// A face that goes all round a closed surface, its boundary in the runs a
+// fitter gives: round one rim, up the seam, back round the other, down the seam.
+const line = (a, b) => ({ degree: 1, knots: [0, 0, 1, 1], ctrlPts: [[...a, 1], [...b, 1]] });
+const backwards = (c) => ({ ...c, knots: c.knots.map((k) => c.knots[0] + c.knots.at(-1) - k).reverse(), ctrlPts: [...c.ctrlPts].reverse() });
+const R = 8, rim = (z, r = R) => { const c = makeCircle([0, 0, z], [1, 0, 0], [0, 1, 0], r); return { degree: c.degree, knots: c.knots, ctrlPts: c.ctrlPts }; };
+function allRound(srf, v0, v1, lower, upper) {
+  const [u0, u1] = [srf.knotsU[0], srf.knotsU.at(-1)];
+  const at = (c) => c.ctrlPts[0].slice(0, 3);
+  const runs = [
+    { pcurve: line([u0, v0, 0], [u1, v0, 0]), edge: lower },
+    { pcurve: line([u1, v0, 0], [u1, v1, 0]), edge: line(at(lower), at(upper)) },
+    { pcurve: line([u1, v1, 0], [u0, v1, 0]), edge: backwards(upper) },
+    { pcurve: line([u0, v1, 0], [u0, v0, 0]), edge: line(at(upper), at(lower)) },
+  ];
+  return { ...srf, trimLoop: [[u0, v0], [u1, v0], [u1, v1], [u0, v1]], trimHoles: [], trimLoopFit: { runs } };
+}
+
+test('a loose wall all round a closed surface has one seam edge', () => {
+  const srf = extrude(makeCircle([0, 0, 0], [1, 0, 0], [0, 1, 0], R), [0, 0, 1], 10);
+  const [a, b] = [srf.knotsV[0], srf.knotsV.at(-1)];
+  const built = trimmedSurfaceToRhinoBrep(rhino, allRound(srf, a + 0.2 * (b - a), a + 0.8 * (b - a), rim(2), rim(8)), 0.001);
+  assert.ok(built.brep, `refused: ${built.log}`);
+  assert.equal(built.brep.edges().count, 3, 'two rims and the seam');
+  assert.equal(built.brep.vertices().count, 2);
+});
+
+test('a loose face with an apex writes it as a singular trim', () => {
+  // A cone: the extruded circle with its far row collapsed to the apex.
+  const wall = extrude(makeCircle([0, 0, 0], [1, 0, 0], [0, 1, 0], R), [0, 0, 1], 12);
+  const srf = { ...wall, ctrlNet: wall.ctrlNet.map(([p, q]) => [p, [0, 0, 12, q[3]]]) };
+  const [a, b] = [srf.knotsV[0], srf.knotsV.at(-1)];
+  const apex = { degree: 1, knots: [0, 0, 1, 1], ctrlPts: [[0, 0, 12, 1], [0, 0, 12, 1]] };
+  const face = allRound(srf, a, b, rim(0), apex);
+  face.trimLoopFit.runs[1].edge = line([R, 0, 0], [0, 0, 12]);
+  face.trimLoopFit.runs[3].edge = line([0, 0, 12], [R, 0, 0]);
+  const built = trimmedSurfaceToRhinoBrep(rhino, face, 0.001);
+  assert.ok(built.brep, `refused: ${built.log}`);
+  assert.equal(built.brep.edges().count, 2, 'the rim and the seam, no edge at the apex');
+  assert.equal(built.brep.faces().get(0).loops.get(0).trims.count, 4);
 });

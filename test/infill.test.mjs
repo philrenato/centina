@@ -55,7 +55,7 @@ function strutsThroughAir(body, graph, samples = 8) {
 // Cells, frame, jitter
 
 test('cell facts: valence and struts per conventional cell', () => {
-  const expect = { kelvin: [12, 24, 4], voronoi: [12, 24, 4], diamond: [8, 16, 4], cubic: [1, 3, 6], gyroid: [8, 12, 3], octet: [4, 24, 12] };
+  const expect = { kelvin: [12, 24, 4], voronoi: [12, 24, 4], diamond: [8, 16, 4], cubic: [1, 3, 6], bcc: [2, 8, 8], gyroid: [8, 12, 3], octet: [4, 24, 12] };
   for (const k of INFILL_CELL_TYPES) {
     const c = INFILL_CELLS[k];
     assert.deepEqual([c.nodesPerCell, c.strutsPerCell, c.valence], expect[k], k);
@@ -66,7 +66,7 @@ test('cell facts: valence and struts per conventional cell', () => {
 });
 
 test('every interior node has the cell type\'s valence, every strut its length', () => {
-  for (const cell of ['kelvin', 'diamond', 'cubic', 'gyroid', 'octet']) {
+  for (const cell of ['kelvin', 'diamond', 'cubic', 'bcc', 'gyroid', 'octet']) {
     const { graph } = latticeGraph(BOX, { cell, size: 10 });
     const deg = degrees(graph);
     let checked = 0;

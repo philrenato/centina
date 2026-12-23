@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { tessellateTrimmedSurface, tessellationArea, clipPolygonToRect, triangulatePolygon2D, mergeLoopsKeyhole } from '../kernel/trimtess.mjs';
+import { tessellateTrimmedSurface, tessellationArea, clipPolygonToRect, triangulatePolygon2D, triangulateClipWalk2D, mergeLoopsKeyhole } from '../kernel/trimtess.mjs';
 import { makeLine, makeArc, extrude } from '../kernel/primitives.mjs';
 import { trivialTrimLoop, signedArea2D, pointInUVPolygon } from '../kernel/trim.mjs';
 
@@ -424,4 +424,28 @@ test('manifold: an exactly concentric hole (the residual case above) welds manif
   // not a general guarantee — see the module header.
   const area = tessellationArea(tris);
   assert.ok(Math.abs(area - expectedArea) < 1e-6, `concentric pair: expected ${expectedArea}, got ${area}`);
+});
+
+test('a side with many points on it: no triangle of the face is a sliver along that side', () => {
+  // A wedge of a face whose long side carries points a hair either side of its line, and
+  // whose other points all clip first.
+  for (const n of [40, 150]) for (const seed of [1, 2, 3, 4]) {
+    let h = seed * 7919; const r = () => ((h = (h * 48271) % 2147483647) / 2147483647 - 0.5) * 2e-7;
+    const poly = [[0, 0], [0.1, -0.3], [0.9, -0.3], [1, 0], ...Array.from({ length: n }, (_, i) => [1 - (i + 1) / (n + 1), r()])];
+    const tris = triangulatePolygon2D(poly), tall = (t) => { const p = t.map((i) => poly[i]), l = Math.max(...p.map((a, i) => Math.hypot(a[0] - p[(i + 1) % 3][0], a[1] - p[(i + 1) % 3][1]))); return ((p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0])) / l; };
+    assert.equal(tris.length, poly.length - 2);
+    assert.ok(Math.min(...tris.map(tall)) > 1e-4, `${n}/${seed}: thinnest ${Math.min(...tris.map(tall))}`);
+  }
+});
+
+test('a clip whose outline crosses itself is cut at the crossing: the region whole, the lobe wound backwards left out', () => {
+  // The cell a wall's outline crosses the rim of a hole in, as fractions of the cell.
+  const cell = [[1, 1], [1, 0.775958992286582], [0.5898978834018078, 0], [0.646028092393448, 0], [0.646028092393448, 1]];
+  const r = triangulateClipWalk2D(cell);
+  assert.ok(r, 'the crossing is cut');
+  const y = (0.646028092393448 - 0.5898978834018078) / (1 - 0.5898978834018078) * 0.775958992286582;
+  const lobe = (0.646028092393448 - 0.5898978834018078) * y / 2, area = (1 - 0.646028092393448) * ((1 - y) + (1 - 0.775958992286582)) / 2;
+  assert.ok(Math.abs(r.excluded - lobe) < 1e-12, `${r.excluded} left out, not ${lobe}`);
+  const got = r.tris.reduce((s, t) => { const [a, b, c] = t.map((i) => r.points[i]); return s + Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2; }, 0);
+  assert.ok(Math.abs(got - area) < 1e-12, `${got} covered, not ${area}`);
 });

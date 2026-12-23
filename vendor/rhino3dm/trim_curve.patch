@@ -1,0 +1,63 @@
+diff --git a/src/bindings/bnd_brep.cpp b/src/bindings/bnd_brep.cpp
+index 296e38e..c75f778 100644
+--- a/src/bindings/bnd_brep.cpp
++++ b/src/bindings/bnd_brep.cpp
+@@ -311,6 +311,36 @@ int BND_BrepTrim::EndVertexIndex() const
+   return m_trim->m_vi[1];
+ }
+ 
++#if defined(ON_WASM_COMPILE)
++// The trim's own 2-D curve, sampled in loop direction as a flat [u,v,u,v,...]
++// array: `perSpan` steps in every span, both ends included. The parameters are
++// those of the surface's NURBS form, which is what toNurbsSurface() hands out;
++// a surface of revolution or an arc extrusion is parameterized differently
++// from its own NURBS form.
++emscripten::val BND_BrepTrim::UVSamples(int perSpan) const
++{
++  emscripten::val out = emscripten::val::array();
++  if (nullptr == m_trim || perSpan < 1) return out;
++  const ON_Surface* srf = m_trim->SurfaceOf();
++  const int spans = m_trim->SpanCount();
++  if (nullptr == srf || spans < 1) return out;
++  ON_SimpleArray<double> knots(spans + 1);
++  knots.SetCount(spans + 1);
++  if (!m_trim->GetSpanVector(knots.Array())) return out;
++  int n = 0;
++  for (int i = 0; i < spans; i++) {
++    for (int j = (i ? 1 : 0); j <= perSpan; j++) {
++      const ON_3dPoint p = m_trim->PointAt(knots[i] + (knots[i + 1] - knots[i]) * (double(j) / perSpan));
++      double u = p.x, v = p.y;
++      if (!srf->GetNurbFormParameterFromSurfaceParameter(p.x, p.y, &u, &v)) { u = p.x; v = p.y; }
++      out.set(n++, u);
++      out.set(n++, v);
++    }
++  }
++  return out;
++}
++#endif
++
+ //////////////////////////////////////////////////////////////////////////////
+ // BND_BrepTrimList
+ 
+@@ -828,6 +858,7 @@ void initBrepBindings(void*)
+     .property("isReversed", &BND_BrepTrim::IsReversed)
+     .property("startVertexIndex", &BND_BrepTrim::StartVertexIndex)
+     .property("endVertexIndex", &BND_BrepTrim::EndVertexIndex)
++    .function("uvSamples", &BND_BrepTrim::UVSamples)
+     ;
+ 
+   class_<BND_BrepTrimList>("BrepTrimList")
+diff --git a/src/bindings/bnd_brep.h b/src/bindings/bnd_brep.h
+index a7f4435..cc661fd 100644
+--- a/src/bindings/bnd_brep.h
++++ b/src/bindings/bnd_brep.h
+@@ -34,6 +34,9 @@ public:
+   bool IsReversed() const;
+   int StartVertexIndex() const;
+   int EndVertexIndex() const;
++#if defined(ON_WASM_COMPILE)
++  emscripten::val UVSamples(int perSpan) const;
++#endif
+ };
+ 
+ class BND_BrepTrimList {

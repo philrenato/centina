@@ -106,7 +106,7 @@ function cross2(ax, ay, bx, by) { return ax * by - ay * bx; }
    necessarily touch an adjacent edge of the merged polygon and the hole,
    as not a crossing, with no special-case skip needed). A bridge that
    grazes exactly through a third vertex (collinear, not a proper crossing)
-   is rejected separately by `bridgeIsValid`'s distance test. */
+   is rejected separately by `bridgeEdgeGrid`'s distance test. */
 // Perpendicular distance from point `p` to the (finite) segment a-b —
 // used below to reject a bridge candidate that grazes exactly through a
 // third vertex (collinear-touch, not a proper crossing — segmentsIntersect's
@@ -123,40 +123,146 @@ function distPointToSegment(p, a, b) {
   return Math.hypot(p[0] - cx, p[1] - cy);
 }
 // A candidate bridge (p,q) is valid only if it (1) crosses no edge of any
-// polygon in `polys` (the strict-inequality segmentsIntersect check,
-// naturally excluding the bridge's own two adjacent edges — see the
-// header comment above), (2) doesn't graze within `tol` of any other
-// vertex of those polygons (a near-collinear touch that segmentsIntersect
-// can't see), and (3) travels through the "outer minus holes" solid
-// region — checked via its own midpoint against the original loops, not
-// the merged polygon (whose own duplicated bridge vertices would make a
-// self-consistency check meaningless): inside `outerLoop`, outside every
-// loop in `allHoles`. This last check is what catches a candidate that's
-// technically non-crossing (e.g. leaving from a reflex vertex of a
-// non-convex outer) yet travels outside the trimmed region entirely.
-// `tests` (optional): classifiers for outerLoop and allHoles made once by a caller
-// that asks about many bridges; the same answers as pointInUVPolygon. The midpoint
-// is asked first: it is the cheap test, and every test must pass.
-function bridgeIsValid(p, q, polys, outerLoop, allHoles, tol = 1e-9, tests = null) {
-  const mx = (p[0] + q[0]) / 2, my = (p[1] + q[1]) / 2;
-  if (tests) {
-    if (tests.inOuter(mx, my) === 'outside') return false;
-    for (const t of tests.inHoles) if (t(mx, my) === 'inside') return false;
-  } else {
-    if (pointInUVPolygon(outerLoop, mx, my) === 'outside') return false;
-    for (const h of allHoles) if (pointInUVPolygon(h, mx, my) === 'inside') return false;
-  }
+// polygon in play (the strict-inequality segmentsIntersect check, naturally
+// excluding the bridge's own two adjacent edges — see the header comment
+// above), (2) doesn't graze within `tol` of any other vertex of those polygons
+// (a near-collinear touch that segmentsIntersect can't see), and (3) travels
+// through the "outer minus holes" solid region — checked via its own midpoint
+// against the original loops, not the merged polygon (whose own duplicated
+// bridge vertices would make a self-consistency check meaningless). This last
+// check is what catches a candidate that's technically non-crossing (e.g.
+// leaving from a reflex vertex of a non-convex outer) yet travels outside the
+// trimmed region entirely.
+function bridgeSamePt(a, b, tol) { return Math.hypot(a[0] - b[0], a[1] - b[1]) < tol; }
+// Every edge of `polys` in a uniform grid, so a bridge is tested against the
+// edges near it instead of all of them. An edge is filed in each cell it passes
+// through, row by row, widened by `pad`: far more than `tol` and the rounding
+// of the walk, so a cell list can hold extra edges but never misses one.
+// clear(p, q): no edge properly crosses p-q, and no vertex other than the
+// bridge's own ends lies within `tol` of it. add(p, q) files one more edge.
+function bridgeEdgeGrid(polys, tol) {
+  let count = 0, x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const poly of polys) {
-    const n = poly.length;
-    for (let i = 0; i < n; i++) {
-      const a = poly[i], b = poly[(i + 1) % n];
-      if (segmentsIntersect(p, q, a, b)) return false;
-      if (!samePt(a, p, tol) && !samePt(a, q, tol) && distPointToSegment(a, p, q) < tol) return false;
+    count += poly.length;
+    for (const [x, y] of poly) {
+      if (x < x0) x0 = x; if (x > x1) x1 = x;
+      if (y < y0) y0 = y; if (y > y1) y1 = y;
     }
   }
-  return true;
+  const from = new Array(count), to = new Array(count);
+  let e = 0;
+  for (const poly of polys) for (let i = 0; i < poly.length; i++) { from[e] = poly[i]; to[e++] = poly[(i + 1) % poly.length]; }
+  const side = Math.max(1, Math.min(512, Math.ceil(Math.sqrt(count))));
+  const pad = tol + 1e-9 * Math.max(x1 - x0, y1 - y0) + 1e-12 * Math.max(Math.abs(x0), Math.abs(x1), Math.abs(y0), Math.abs(y1));
+  const w = (x1 - x0) / side || 1, h = (y1 - y0) / side || 1;
+  const clampCell = (c) => (c > 0 ? Math.min(side - 1, Math.floor(c)) : 0);
+  // visit(cell) for every cell within `pad` of segment a-b; stops when it returns true.
+  const walk = (a, b, visit) => {
+    if (!Number.isFinite(b[0] + b[1])) b = a; // an edge to a broken vertex crosses nothing; its good end still counts
+    const yl = Math.min(a[1], b[1]), yh = Math.max(a[1], b[1]), dy = b[1] - a[1], dx = b[0] - a[0];
+    const r1 = clampCell((yh + pad - y0) / h);
+    for (let r = clampCell((yl - pad - y0) / h); r <= r1; r++) {
+      let xa = a[0], xb = b[0];
+      if (yh - yl > h) { // the part of the segment inside this row
+        const t0 = Math.max(0, Math.min(1, (y0 + r * h - pad - a[1]) / dy));
+        const t1 = Math.max(0, Math.min(1, (y0 + (r + 1) * h + pad - a[1]) / dy));
+        xa = a[0] + dx * t0; xb = a[0] + dx * t1;
+      }
+      const c1 = clampCell((Math.max(xa, xb) + pad - x0) / w);
+      for (let c = clampCell((Math.min(xa, xb) - pad - x0) / w); c <= c1; c++) if (visit(r * side + c)) return true;
+    }
+    return false;
+  };
+  const start = new Int32Array(side * side + 1);
+  for (let k = 0; k < count; k++) walk(from[k], to[k], (c) => { start[c + 1]++; return false; });
+  for (let c = 0; c < side * side; c++) start[c + 1] += start[c];
+  const fill = start.slice(), items = new Int32Array(start[side * side]);
+  for (let k = 0; k < count; k++) walk(from[k], to[k], (c) => { items[fill[c]++] = k; return false; });
+  const added = new Map(); // cell -> [[from, to], ...]
+  const blocks = (p, q, a, b) => segmentsIntersect(p, q, a, b)
+    || (distPointToSegment(a, p, q) < tol && !bridgeSamePt(a, p, tol) && !bridgeSamePt(a, q, tol));
+  return {
+    add: (p, q) => { walk(p, q, (c) => { if (added.has(c)) added.get(c).push([p, q]); else added.set(c, [[p, q]]); return false; }); },
+    clear: (p, q) => !walk(p, q, (c) => {
+      for (let s = start[c]; s < start[c + 1]; s++) if (blocks(p, q, from[items[s]], to[items[s]])) return true;
+      const more = added.get(c);
+      if (more) for (const [a, b] of more) if (blocks(p, q, a, b)) return true;
+      return false;
+    }),
+  };
 }
-function samePt(a, b, tol) { return Math.hypot(a[0] - b[0], a[1] - b[1]) < tol; }
+// The region a bridge must run through, asked at its midpoint: in or on
+// `outerLoop`, not inside any of `holes`. A hole's box answers first and its
+// classifier is made the first time a midpoint lands in that box: with hundreds
+// of small holes almost none ever does.
+function bridgeRegionTest(outerLoop, holes) {
+  const inOuter = uvLoopClassifier(outerLoop);
+  const made = new Array(holes.length).fill(null);
+  const box = new Float64Array(holes.length * 4);
+  holes.forEach((h, k) => {
+    let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
+    for (const p of h) {
+      if (!Number.isFinite(p[0]) || !Number.isFinite(p[1])) { u0 = v0 = -Infinity; u1 = v1 = Infinity; break; } // a broken loop's crossings need not pair
+      if (p[0] < u0) u0 = p[0]; if (p[0] > u1) u1 = p[0]; if (p[1] < v0) v0 = p[1]; if (p[1] > v1) v1 = p[1];
+    }
+    // Widened past rounding: beyond it the count of ray crossings is even.
+    const m = Number.isFinite(u0) ? 1e-9 + 8 * Number.EPSILON * Math.max(Math.abs(u0), Math.abs(u1), Math.abs(v0), Math.abs(v1)) : 0;
+    box.set([u0 - m, u1 + m, v0 - m, v1 + m], k * 4);
+  });
+  return (u, v) => {
+    if (inOuter(u, v) === 'outside') return false;
+    for (let k = 0, b = 0; k < holes.length; k++, b += 4) {
+      if (!(u >= box[b] && u <= box[b + 1] && v >= box[b + 2] && v <= box[b + 3])) continue;
+      if ((made[k] ??= uvLoopClassifier(holes[k]))(u, v) === 'inside') return false;
+    }
+    return true;
+  };
+}
+// Every vertex pair (poly[i], hole[j]) as { i, j }, nearest first, ties to the
+// lower i then j; a coincident pair is no bridge and is skipped. Pairs come in
+// bands of growing radius, and within a band in windows of growing size, so the
+// order is the full sort's but only as much of it is built as the caller reads:
+// the first pair that makes a bridge is nearly always among the nearest few.
+function* nearestVertexPairs(poly, hole) {
+  const m = hole.length;
+  let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
+  for (const [u, v] of hole) { if (u < u0) u0 = u; if (u > u1) u1 = u; if (v < v0) v0 = v; if (v > v1) v1 = v; }
+  // No pair of poly[i] is nearer than poly[i] is to the hole's box (less rounding).
+  const low = new Float64Array(poly.length);
+  let first = 0, far = 0; // comparisons, not Math.min/max: a NaN vertex pairs with nothing and must not spread
+  for (let i = 0; i < poly.length; i++) {
+    const [u, v] = poly[i];
+    const du = Math.max(u0 - u, u - u1, 0), dv = Math.max(v0 - v, v - v1, 0);
+    low[i] = (du * du + dv * dv) * (1 - 1e-12);
+    if (!(low[i] >= low[first])) first = low[i] < Infinity ? i : first;
+    const fu = Math.max(Math.abs(u - u0), Math.abs(u - u1)), fv = Math.max(Math.abs(v - v0), Math.abs(v - v1));
+    if (fu * fu + fv * fv > far) far = fu * fu + fv * fv;
+  }
+  const distSq = (i, j) => { const dx = poly[i][0] - hole[j][0], dy = poly[i][1] - hole[j][1]; return dx * dx + dy * dy; };
+  let reach = Infinity;
+  for (let j = 0; j < m; j++) { const d = distSq(first, j); if (d < reach) reach = d; }
+  for (let below = -Infinity; below < Infinity; reach *= 4) {
+    reach = reach * 2 >= far ? Infinity : Math.max(reach, far * 1e-12);
+    const key = [], dist = [];
+    for (let i = 0; i < poly.length; i++) {
+      if (!(low[i] <= reach)) continue;
+      for (let j = 0; j < m; j++) {
+        const d = distSq(i, j);
+        if (d >= 1e-18 && d > below && d <= reach) { key.push(i * m + j); dist.push(d); }
+      }
+    }
+    below = reach;
+    const sorted = key.length > 256 ? Float64Array.from(dist).sort() : null;
+    for (let done = 0, under = -Infinity, size = 256; done < key.length; size *= 2) {
+      const top = sorted ? sorted[Math.min(key.length, done + size) - 1] : Infinity;
+      const win = [];
+      for (let k = 0; k < key.length; k++) if (dist[k] > under && dist[k] <= top) win.push(k);
+      win.sort((a, b) => dist[a] - dist[b] || a - b);
+      for (const k of win) yield { i: Math.floor(key[k] / m), j: key[k] % m };
+      done += win.length; under = top;
+    }
+  }
+}
 // Splices `hole` into `poly` at poly[mergeAtI]/hole[holeAtJ]: walks the
 // hole once, starting and ending at holeAtJ, then returns to poly[mergeAtI]
 // a second time before continuing — the "slit" shape described above.
@@ -176,62 +282,19 @@ function spliceHoleAt(poly, mergeAtI, hole, holeAtJ) {
 export function mergeLoopsKeyhole(outer, holes) {
   let merged = outer.slice();
   const remaining = holes.slice();
-  const allHoles = holes; // fixed for the whole merge — every candidate's midpoint must stay outside all of them, not just the ones left to process
-  // A hole is asked only whether a midpoint is inside it, and a point beyond
-  // its box (widened past rounding) has an even count of ray crossings, so
-  // the box answers first; with hundreds of small holes that is most asks.
-  const holeTest = (h) => {
-    const c = uvLoopClassifier(h);
-    let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
-    for (const p of h) {
-      if (!Number.isFinite(p[0]) || !Number.isFinite(p[1])) return c; // a broken loop's crossings need not pair
-      if (p[0] < u0) u0 = p[0]; if (p[0] > u1) u1 = p[0]; if (p[1] < v0) v0 = p[1]; if (p[1] > v1) v1 = p[1];
-    }
-    const m = 1e-9 + 8 * Number.EPSILON * Math.max(Math.abs(u0), Math.abs(u1), Math.abs(v0), Math.abs(v1));
-    u0 -= m; u1 += m; v0 -= m; v1 += m;
-    return (u, v) => (u >= u0 && u <= u1 && v >= v0 && v <= v1 ? c(u, v) : 'outside');
-  };
-  const tests = { inOuter: uvLoopClassifier(outer), inHoles: allHoles.map(holeTest) };
+  // The region is fixed for the whole merge: every bridge's midpoint must stay
+  // outside all the holes, not just the ones left to process.
+  const through = bridgeRegionTest(outer, holes);
+  // Splicing a hole in keeps every edge there was and adds only the bridge, so
+  // the edges a candidate must clear are filed once and each bridge as it lands.
+  const grid = bridgeEdgeGrid([outer, ...holes], 1e-9);
   let waited = 0;
   while (remaining.length) {
     const hole = remaining.shift();
-    // The nearest valid pair, ties to the lower i then j: candidates in that
-    // order, and the first that validates. Validating only until then, rather
-    // than every pair nearer than the best so far, is what keeps a dense
-    // loop with holes from costing (merged x hole) full validations.
-    // In windows of the nearest: the distances alone sorted (a typed array, no
-    // comparator), then each window's pairs — every pair whose distance falls
-    // between two thresholds — sorted by (distance, i, j) and tried. The windows
-    // partition the distances, so this is the full sorted order, built only as
-    // far as the first bridge that validates. Each window is twice the last:
-    // building one scans every pair, so where most bridges fail (a hole that
-    // waits, or none can reach) fixed windows would cost pairs^2 / 256.
-    const nm = merged.length * hole.length;
-    const dist = new Float64Array(nm);
-    let count = 0;
-    for (let i = 0; i < merged.length; i++) {
-      const p = merged[i];
-      for (let j = 0; j < hole.length; j++) {
-        const q = hole[j];
-        const dx = p[0] - q[0], dy = p[1] - q[1];
-        const distSq = dx * dx + dy * dy;
-        dist[i * hole.length + j] = distSq;
-        if (distSq >= 1e-18) count++; // a degenerate coincident bridge is skipped
-      }
-    }
-    const sorted = dist.filter((d) => d >= 1e-18).sort();
-    const polys = [merged, hole, ...remaining];
     let best = null;
-    for (let w0 = 0, below = -Infinity, size = 256; w0 < count && !best; size *= 2) {
-      const thr = sorted[Math.min(count, w0 + size) - 1];
-      const win = [];
-      for (let k = 0; k < nm; k++) { const d = dist[k]; if (d >= 1e-18 && d > below && d <= thr) win.push(k); }
-      win.sort((a, b) => dist[a] - dist[b] || a - b);
-      for (const k of win) {
-        const i = Math.floor(k / hole.length), j = k - i * hole.length;
-        if (bridgeIsValid(merged[i], hole[j], polys, outer, allHoles, 1e-9, tests)) { best = { i, j }; break; }
-      }
-      w0 += win.length; below = thr;
+    for (const c of nearestVertexPairs(merged, hole)) {
+      const p = merged[c.i], q = hole[c.j];
+      if (grid.clear(p, q) && through((p[0] + q[0]) / 2, (p[1] + q[1]) / 2)) { best = c; break; }
     }
     if (!best) {
       if (waited >= remaining.length) throw new Error('mergeLoopsKeyhole: no valid non-crossing bridge found for a hole loop — the hole likely overlaps another loop');
@@ -240,6 +303,7 @@ export function mergeLoopsKeyhole(outer, holes) {
       continue;
     }
     waited = 0;
+    grid.add(merged[best.i], hole[best.j]);
     merged = spliceHoleAt(merged, best.i, hole, best.j);
   }
   return merged;
@@ -275,48 +339,48 @@ function walkLoop(loop, a, b) {
  *
  * The second bridge must be independent of the first: not sharing an
  * endpoint, not crossing it, and not grazing collinearly through either of
- * its endpoints (the same near-collinear case bridgeIsValid's own tolerance
+ * its endpoints (the same near-collinear case bridgeEdgeGrid's own tolerance
  * check exists for). Returns null when no such pair exists, so a caller can
  * refuse rather than emit a face it cannot weld.
  *
  * `obstacles` are further holes inside `outer` that stay holes of whichever
  * piece they land in: both bridges must pass clear of them exactly as they
  * pass clear of `hole` — no crossing, no grazing a vertex, midpoint outside.
+ *
+ * A hole that touches the outer loop at a corner both carry is bridged there
+ * already, at no length: one more bridge parts it, and the corner is passed once
+ * by each piece.
  */
 export function splitAnnulusTwoBridges(outer, hole, tol = 1e-9, obstacles = []) {
-  const polys = [outer, hole, ...obstacles];
-  const holesAll = [hole, ...obstacles];
-  const candidates = [];
-  for (let i = 0; i < outer.length; i++) {
-    for (let j = 0; j < hole.length; j++) {
-      const p = outer[i], q = hole[j];
-      const dx = p[0] - q[0], dy = p[1] - q[1];
-      const distSq = dx * dx + dy * dy;
-      if (distSq < 1e-18) continue;
-      if (!bridgeIsValid(p, q, polys, outer, holesAll, tol)) continue;
-      candidates.push({ i, j, distSq, p, q });
-    }
+  const { clear } = bridgeEdgeGrid([outer, hole, ...obstacles], tol);
+  const through = bridgeRegionTest(outer, [hole, ...obstacles]);
+  // The nearest valid pair, then the nearest valid one independent of it.
+  let first = null, second = null;
+  for (let i = 0; i < outer.length && !first; i++) {
+    const j = hole.findIndex((q) => Math.hypot(q[0] - outer[i][0], q[1] - outer[i][1]) <= tol);
+    if (j >= 0) first = { i, j, p: outer[i], q: hole[j], touch: true };
   }
-  if (candidates.length < 2) return null;
-  candidates.sort((a, b) => a.distSq - b.distSq);
-
-  const first = candidates[0];
-  let second = null;
-  for (const c of candidates) {
-    if (c.i === first.i || c.j === first.j) continue; // must not share an endpoint
-    if (segmentsIntersect(first.p, first.q, c.p, c.q)) continue;
-    if (distPointToSegment(c.p, first.p, first.q) < tol) continue;
-    if (distPointToSegment(c.q, first.p, first.q) < tol) continue;
-    if (distPointToSegment(first.p, c.p, c.q) < tol) continue;
-    if (distPointToSegment(first.q, c.p, c.q) < tol) continue;
-    second = c;
-    break;
+  for (const { i, j } of nearestVertexPairs(outer, hole)) {
+    const p = outer[i], q = hole[j];
+    if (first) {
+      if (i === first.i || j === first.j) continue; // must not share an endpoint
+      if (segmentsIntersect(first.p, first.q, p, q)) continue;
+      if (distPointToSegment(p, first.p, first.q) < tol) continue;
+      if (distPointToSegment(q, first.p, first.q) < tol) continue;
+      if (distPointToSegment(first.p, p, q) < tol) continue;
+      if (distPointToSegment(first.q, p, q) < tol) continue;
+    }
+    if (!clear(p, q) || !through((p[0] + q[0]) / 2, (p[1] + q[1]) / 2)) continue;
+    if (first) { second = { i, j }; break; }
+    first = { i, j, p, q };
   }
   if (!second) return null;
 
+  const there = walkLoop(hole, second.j, first.j), back = walkLoop(hole, first.j, second.j);
+  if (first.touch) { there.pop(); back.shift(); }
   return [
-    [...walkLoop(outer, first.i, second.i), ...walkLoop(hole, second.j, first.j)],
-    [...walkLoop(outer, second.i, first.i), ...walkLoop(hole, first.j, second.j)],
+    [...walkLoop(outer, first.i, second.i), ...there],
+    [...walkLoop(outer, second.i, first.i), ...back],
   ];
 }
 
@@ -343,29 +407,29 @@ function boxFullyInside(inner, outer, margin = 1e-9) {
 // Returns a new polygon (possibly empty) — the exact intersection region,
 // regardless of the subject's own convexity.
 export function clipPolygonToRect(subject, uMin, uMax, vMin, vMax) {
-  const planes = [
-    { keep: (p) => p[0] >= uMin - 1e-9, at: (a, b) => [uMin, a[1] + (uMin - a[0]) / (b[0] - a[0]) * (b[1] - a[1])] },
-    { keep: (p) => p[0] <= uMax + 1e-9, at: (a, b) => [uMax, a[1] + (uMax - a[0]) / (b[0] - a[0]) * (b[1] - a[1])] },
-    { keep: (p) => p[1] >= vMin - 1e-9, at: (a, b) => [a[0] + (vMin - a[1]) / (b[1] - a[1]) * (b[0] - a[0]), vMin] },
-    { keep: (p) => p[1] <= vMax + 1e-9, at: (a, b) => [a[0] + (vMax - a[1]) / (b[1] - a[1]) * (b[0] - a[0]), vMax] },
-  ];
+  return dedupeConsecutive(clipPolygonToStrip(clipPolygonToStrip(subject, 0, uMin, uMax), 1, vMin, vMax));
+}
+// Sutherland-Hodgman against the two planes lo and hi of one axis. Each vertex's
+// side is asked once and carried to the next edge.
+function clipPolygonToStrip(subject, axis, lo, hi) {
+  const other = 1 - axis;
   let output = subject;
-  for (const plane of planes) {
-    if (output.length === 0) break;
+  for (let side = 0; side < 2 && output.length; side++) {
+    const at = side ? hi : lo, limit = side ? hi + 1e-9 : lo - 1e-9;
     const input = output;
     output = [];
+    let prev = input[input.length - 1], prevIn = side ? prev[axis] <= limit : prev[axis] >= limit;
     for (let i = 0; i < input.length; i++) {
-      const cur = input[i], prev = input[(i - 1 + input.length) % input.length];
-      const curIn = plane.keep(cur), prevIn = plane.keep(prev);
-      if (curIn) {
-        if (!prevIn) output.push(plane.at(prev, cur));
-        output.push(cur);
-      } else if (prevIn) {
-        output.push(plane.at(prev, cur));
+      const cur = input[i], curIn = side ? cur[axis] <= limit : cur[axis] >= limit;
+      if (curIn !== prevIn) {
+        const cross = prev[other] + (at - prev[axis]) / (cur[axis] - prev[axis]) * (cur[other] - prev[other]);
+        output.push(axis ? [cross, at] : [at, cross]);
       }
+      if (curIn) output.push(cur);
+      prev = cur; prevIn = curIn;
     }
   }
-  return dedupeConsecutive(output);
+  return output;
 }
 
 // A loop vertex sitting exactly on a clip plane produces a well-known
@@ -576,6 +640,36 @@ export function triangulatePolygon2D(poly) {
     if (!clipped) break; // a degenerate input (e.g. collinear) — stop rather than loop forever
   }
   if (idx.length === 3) triangles.push([idx[0], idx[1], idx[2]]);
+  return openSlivers(poly, triangles, thinH);
+}
+
+// Ears taken off a side with many points on it can leave that side's own points for
+// last, and what is left is a fan of slivers along one line. Where a triangle is no
+// taller than `thin`, the slim ones each trade their long side with the triangle beyond
+// it whenever the thinner of the two gains height by it, so every trade is a gain.
+function openSlivers(poly, triangles, thin) {
+  const shape = (t) => {
+    let k = 0, long = -1;
+    for (let i = 0; i < 3; i++) { const p = poly[t[i]], q = poly[t[(i + 1) % 3]], l = Math.hypot(q[0] - p[0], q[1] - p[1]); if (l > long) { long = l; k = i; } }
+    const [p, q, s] = [poly[t[k]], poly[t[(k + 1) % 3]], poly[t[(k + 2) % 3]]];
+    return { k, tall: long > 0 ? ((q[0] - p[0]) * (s[1] - p[1]) - (q[1] - p[1]) * (s[0] - p[0])) / long : 0 };
+  };
+  const shapes = triangles.map(shape);
+  if (!shapes.some((x) => x.tall < thin)) return triangles;
+  const slim = thin * 1e4, side = new Map(), file = (i) => triangles[i].forEach((a, k) => side.set(`${a},${triangles[i][(k + 1) % 3]}`, i));
+  triangles.forEach((_, i) => file(i));
+  const turn = triangles.map((_, i) => i).filter((i) => shapes[i].tall < slim);
+  for (let left = triangles.length * 64; turn.length && left > 0; left--) {
+    const i = turn.pop(), t = triangles[i], { k, tall } = shapes[i];
+    const p = t[k], q = t[(k + 1) % 3], s = t[(k + 2) % 3], j = side.get(`${q},${p}`);
+    if (j === undefined || tall >= slim) continue;
+    const d = triangles[j].find((x) => x !== p && x !== q), one = [p, d, s], two = [d, q, s], a = shape(one), b = shape(two);
+    if (!(Math.min(a.tall, b.tall) > Math.max(0, Math.min(tall, shapes[j].tall)) * (1 + 1e-9))) continue;
+    side.delete(`${p},${q}`); side.delete(`${q},${p}`);
+    triangles[i] = one; shapes[i] = a; triangles[j] = two; shapes[j] = b; file(i); file(j);
+    // The two, and whoever is beside them, may have a trade to make now.
+    for (const h of [i, j]) { turn.push(h); for (let m = 0; m < 3; m++) { const n = side.get(`${triangles[h][(m + 1) % 3]},${triangles[h][m]}`); if (n !== undefined && shapes[n].tall < slim) turn.push(n); } }
+  }
   return triangles;
 }
 
@@ -1043,8 +1137,9 @@ export function triangulationAreaShortfall(poly, tris) {
  * null, as it is for a loop the ear-clipper cannot cover.
  *
  * `tol` is in the polygon's own units. Returns `{ tris, excluded }`: index
- * triples into `poly`, and the area of the loops left out, so the caller's
- * coverage test is against the shoelace area plus that. */
+ * triples into `points` (`poly`, then the places its steps cross), and the area of
+ * the loops left out, so the caller's coverage test is against the shoelace area
+ * plus that. */
 export function triangulateClipWalk2D(poly, tol = 1e-9) {
   const whole = polygonSignedArea(poly);
   if (!(Math.abs(whole) > 0)) return null;
@@ -1056,7 +1151,19 @@ export function triangulateClipWalk2D(poly, tol = 1e-9) {
     rep.push(i);
     return rep.length - 1;
   });
-  const at = (k) => poly[rep[k]];
+  // Two steps that cross are each split where they do: the walk turns over there.
+  const points = poly.slice(), n = poly.length;
+  for (let i = 0; i < n; i++) for (let j = i + 2; j < n; j++) {
+    const a = poly[i], b = poly[(i + 1) % n], c = poly[j], d = poly[(j + 1) % n];
+    const ex = b[0] - a[0], ey = b[1] - a[1], fx = d[0] - c[0], fy = d[1] - c[1], den = ex * fy - ey * fx;
+    if (!(Math.abs(den) > 1e-14)) continue;
+    const t = ((c[0] - a[0]) * fy - (c[1] - a[1]) * fx) / den, w = ((c[0] - a[0]) * ey - (c[1] - a[1]) * ex) / den;
+    if (t <= 0 || t >= 1 || w <= 0 || w >= 1) continue;
+    const x = [a[0] + t * ex, a[1] + t * ey];
+    if (rep.some((k) => Math.abs(points[k][0] - x[0]) <= tol && Math.abs(points[k][1] - x[1]) <= tol)) continue;
+    rep.push(points.length); points.push(x);
+  }
+  const at = (k) => points[rep[k]];
   const edges = [];
   for (let i = 0; i < poly.length; i++) {
     const a = idOf[i], b = idOf[(i + 1) % poly.length];
@@ -1146,7 +1253,7 @@ export function triangulateClipWalk2D(poly, tol = 1e-9) {
   }
   const tris = [];
   for (const { loop, local } of region) for (const [i, j, k] of local) tris.push([rep[loop[i]], rep[loop[j]], rep[loop[k]]]);
-  return { tris, excluded };
+  return { tris, excluded, points };
 }
 
 export function tessellateTrimmedSurface(srf, loop, uRes, vRes, holes = []) {
@@ -1182,12 +1289,16 @@ export function tessellateTrimmedSurface(srf, loop, uRes, vRes, holes = []) {
     triangles.push([a, c, b], [b, c, d]);
   };
 
+  let column = null;
   const emitClippedCell = (u0, u1, v0, v1, depth = 0) => {
     // removeSpikes right after the clip, then dedupeConsecutive's own
     // logic once more (a spike's removal can leave its two former
     // neighbors newly adjacent and near-duplicate) — see removeSpikes'
     // own header comment for why a bridge-junction cell needs this.
-    const clipped = cleanupClippedPolygon(clipPolygonToRect(mergedLoop, u0, u1, v0, v1));
+    // A column of cells shares its two u planes, so the loop is cut to the
+    // column once and each cell cuts only that piece.
+    if (!column || column.u0 !== u0 || column.u1 !== u1) column = { u0, u1, loop: clipPolygonToStrip(mergedLoop, 0, u0, u1) };
+    const clipped = cleanupClippedPolygon(dedupeConsecutive(clipPolygonToStrip(column.loop, 1, v0, v1)));
     if (clipped.length < 3) return; // cell is entirely outside the effective (outer-minus-holes) region
     if (Math.abs(polygonSignedArea(clipped)) < 1e-15) return; // a zero-area sliver (e.g. a lone bridge slit clipped on its own) contributes nothing
     // Trim holes — a self-touching clip result (a bridge slit crossing
@@ -1222,9 +1333,9 @@ export function tessellateTrimmedSurface(srf, loop, uRes, vRes, holes = []) {
     if (cover.err > cover.want * 1e-9 + 1e-12) {
       const walked = triangulateClipWalk2D(unit);
       if (walked) {
-        const c = triangulationAreaShortfall(unit, walked.tris);
+        const c = { want: cover.want, got: triangulationAreaShortfall(walked.points, walked.tris).got };
         const walkedCover = { want: c.want + walked.excluded, got: c.got, err: Math.abs(c.got - c.want - walked.excluded) };
-        if (walkedCover.err <= walkedCover.want * 1e-9 + 1e-12) { tris = walked.tris; cover = walkedCover; }
+        if (walkedCover.err <= walkedCover.want * 1e-9 + 1e-12) { tris = walked.tris; cover = walkedCover; for (const [u, v] of walked.points.slice(unit.length)) clipped.push([u0 + u * du, v0 + v * dv]); }
       }
     }
     if (cover.err > cover.want * 1e-9 + 1e-12) {

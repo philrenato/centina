@@ -6,42 +6,85 @@
 // Surface derivatives (A4.4, for shading normals / isocurve tangents) are in
 // curvature.mjs (surfaceDerivs).
 
-import { findSpan, basisFuns, basisFunsInto, dersBasisFuns } from './basis.mjs';
+import { findSpan, basisFunsInto, dersBasisFunsInto } from './basis.mjs';
 
-// One control point in homogeneous form. An evaluation reads only the
-// (degU+1)(degV+1) points its spans cover, so each is weighted where it is
-// read; weighting the whole net per call cost O(net) — a 96 x 96 fitted net
-// took ~135 us a point where the span alone takes ~1 us.
-function homogeneousAt(ctrlNet, i, j) {
-  const [x, y, z, w] = ctrlNet[i][j];
-  return [x * w, y * w, z * w, w];
+/* The evaluators allocate nothing but what they return. Basis rows live in
+   shared scratch, sized to the degree (a typed array drops an out-of-range
+   write instead of throwing), and the homogeneous sums are locals. An
+   evaluation reads only the (degU+1)(degV+1) points its spans cover, each
+   weighted where it is read: the net is never copied, so a control point moved
+   in place is seen by the next call. */
+let evalNu = new Float64Array(8), evalNv = new Float64Array(8);
+let evalDu = new Float64Array(8), evalDv = new Float64Array(8);
+const evalRowsU = [evalNu, evalDu], evalRowsV = [evalNv, evalDv];
+function ensureEvalRows(p, q) {
+  const d = Math.max(p, q) + 1;
+  if (d <= evalNu.length) return;
+  evalRowsU[0] = evalNu = new Float64Array(d); evalRowsV[0] = evalNv = new Float64Array(d);
+  evalRowsU[1] = evalDu = new Float64Array(d); evalRowsV[1] = evalDv = new Float64Array(d);
 }
 
 export function surfacePointHomogeneous(srf, u, v) {
   assertSurface(srf, 'surfacePoint');
-  const { degU: p, degV: q, knotsU: U, knotsV: V } = srf;
-  const net = srf.ctrlNet;
-  const n = net.length - 1;
-  const m = net[0].length - 1;
-  const uspan = findSpan(n, p, u, U);
-  const Nu = basisFuns(uspan, u, p, U);
-  const vspan = findSpan(m, q, v, V);
-  const Nv = basisFuns(vspan, v, q, V);
-
-  const temp = [];
+  const { degU: p, degV: q, knotsU: U, knotsV: V, ctrlNet: net } = srf;
+  ensureEvalRows(p, q);
+  const i0 = findSpan(net.length - 1, p, u, U), j0 = findSpan(net[0].length - 1, q, v, V);
+  basisFunsInto(i0, u, p, U, evalNu);
+  basisFunsInto(j0, v, q, V, evalNv);
+  let sx = 0, sy = 0, sz = 0, sw = 0;
   for (let l = 0; l <= q; l++) {
-    const s = [0, 0, 0, 0];
+    let x = 0, y = 0, z = 0, w = 0;
     for (let k = 0; k <= p; k++) {
-      const cp = homogeneousAt(net, uspan - p + k, vspan - q + l);
-      for (let c = 0; c < 4; c++) s[c] += Nu[k] * cp[c];
+      const cp = net[i0 - p + k][j0 - q + l], N = evalNu[k], cw = cp[3];
+      x += N * (cp[0] * cw); y += N * (cp[1] * cw); z += N * (cp[2] * cw); w += N * cw;
     }
-    temp.push(s);
+    const N = evalNv[l];
+    sx += N * x; sy += N * y; sz += N * z; sw += N * w;
   }
-  const Sw = [0, 0, 0, 0];
-  for (let l = 0; l <= q; l++) {
-    for (let c = 0; c < 4; c++) Sw[c] += Nv[l] * temp[l][c];
+  return [sx, sy, sz, sw];
+}
+
+/* Points on a grid of parameters, x y z each, u by u: the same point
+   surfacePoint returns for (us[a], vs[b]), to the last bit. Each u's basis is
+   taken once and contracts the net to one row of columns; each v's is taken
+   once for every row. */
+export function surfacePointGrid(srf, us, vs) {
+  assertSurface(srf, 'surfacePointGrid');
+  const { degU: p, degV: q, knotsU: U, knotsV: V, ctrlNet: net } = srf;
+  ensureEvalRows(p, q);
+  const nv = vs.length, m = net[0].length;
+  const out = new Float64Array(us.length * nv * 3);
+  const first = new Int32Array(nv), Nv = new Float64Array(nv * (q + 1));
+  let jLo = m, jHi = -1;
+  for (let b = 0; b < nv; b++) {
+    const j0 = first[b] = findSpan(m - 1, q, vs[b], V) - q;
+    basisFunsInto(j0 + q, vs[b], q, V, evalNv);
+    for (let l = 0; l <= q; l++) Nv[b * (q + 1) + l] = evalNv[l];
+    if (j0 < jLo) jLo = j0;
+    if (j0 + q > jHi) jHi = j0 + q;
   }
-  return Sw;
+  const col = new Float64Array(m * 4);
+  for (let a = 0, o = 0; a < us.length; a++) {
+    const i0 = findSpan(net.length - 1, p, us[a], U) - p;
+    basisFunsInto(i0 + p, us[a], p, U, evalNu);
+    for (let j = jLo; j <= jHi; j++) {
+      let x = 0, y = 0, z = 0, w = 0;
+      for (let k = 0; k <= p; k++) {
+        const cp = net[i0 + k][j], N = evalNu[k], cw = cp[3];
+        x += N * (cp[0] * cw); y += N * (cp[1] * cw); z += N * (cp[2] * cw); w += N * cw;
+      }
+      col[j * 4] = x; col[j * 4 + 1] = y; col[j * 4 + 2] = z; col[j * 4 + 3] = w;
+    }
+    for (let b = 0; b < nv; b++) {
+      let sx = 0, sy = 0, sz = 0, sw = 0;
+      for (let l = 0, c = first[b] * 4, n = b * (q + 1); l <= q; l++, c += 4) {
+        const N = Nv[n + l];
+        sx += N * col[c]; sy += N * col[c + 1]; sz += N * col[c + 2]; sw += N * col[c + 3];
+      }
+      out[o++] = sx / sw; out[o++] = sy / sw; out[o++] = sz / sw;
+    }
+  }
+  return out;
 }
 
 /* Validates the surface shape, the surface half of `assertCurve`, so a
@@ -363,32 +406,31 @@ export function nearestCellDirection(fu, fv) {
 // needed, no mixed partial), and the quotient rule on the homogeneous form
 // applies per direction: Su = (Swu - wu*S)/w, Sv = (Swv - wv*S)/w.
 export function surfacePointAndPartials(srf, u, v) {
-  const { degU: p, degV: q, knotsU: U, knotsV: V } = srf;
-  const net = srf.ctrlNet;
-  const n = net.length - 1;
-  const m = net[0].length - 1;
-  const uspan = findSpan(n, p, u, U);
-  const dersU = dersBasisFuns(uspan, u, p, 1, U); // dersU[0]=N, dersU[1]=N'
-  const vspan = findSpan(m, q, v, V);
-  const dersV = dersBasisFuns(vspan, v, q, 1, V);
-  const Sw = [0, 0, 0, 0], Swu = [0, 0, 0, 0], Swv = [0, 0, 0, 0];
+  const { degU: p, degV: q, knotsU: U, knotsV: V, ctrlNet: net } = srf;
+  ensureEvalRows(p, q);
+  const i0 = findSpan(net.length - 1, p, u, U), j0 = findSpan(net[0].length - 1, q, v, V);
+  dersBasisFunsInto(i0, u, p, 1, U, evalRowsU); // the functions, then their first derivatives
+  dersBasisFunsInto(j0, v, q, 1, V, evalRowsV);
+  let sx = 0, sy = 0, sz = 0, sw = 0;
+  let ux = 0, uy = 0, uz = 0, uw = 0;
+  let vx = 0, vy = 0, vz = 0, vw = 0;
   for (let k = 0; k <= p; k++) {
+    const row = net[i0 - p + k], N = evalNu[k], D = evalDu[k];
     for (let l = 0; l <= q; l++) {
-      const cp = homogeneousAt(net, uspan - p + k, vspan - q + l);
-      const Nu0 = dersU[0][k], Nu1 = dersU[1][k];
-      const Nv0 = dersV[0][l], Nv1 = dersV[1][l];
-      for (let c = 0; c < 4; c++) {
-        Sw[c] += Nu0 * Nv0 * cp[c];
-        Swu[c] += Nu1 * Nv0 * cp[c];
-        Swv[c] += Nu0 * Nv1 * cp[c];
-      }
+      const cp = row[j0 - q + l];
+      const w = cp[3], x = cp[0] * w, y = cp[1] * w, z = cp[2] * w;
+      const a = N * evalNv[l], b = D * evalNv[l], c = N * evalDv[l];
+      sx += a * x; sy += a * y; sz += a * z; sw += a * w;
+      ux += b * x; uy += b * y; uz += b * z; uw += b * w;
+      vx += c * x; vy += c * y; vz += c * z; vw += c * w;
     }
   }
-  const w = Sw[3];
-  const point = [Sw[0] / w, Sw[1] / w, Sw[2] / w];
-  const su = [(Swu[0] - Swu[3] * point[0]) / w, (Swu[1] - Swu[3] * point[1]) / w, (Swu[2] - Swu[3] * point[2]) / w];
-  const sv = [(Swv[0] - Swv[3] * point[0]) / w, (Swv[1] - Swv[3] * point[1]) / w, (Swv[2] - Swv[3] * point[2]) / w];
-  return { point, su, sv };
+  const x = sx / sw, y = sy / sw, z = sz / sw;
+  return {
+    point: [x, y, z],
+    su: [(ux - uw * x) / sw, (uy - uw * y) / sw, (uz - uw * z) / sw],
+    sv: [(vx - vw * x) / sw, (vy - vw * y) / sw, (vz - vw * z) / sw],
+  };
 }
 
 // Wraps t into [tMin,tMax) when `closed`, otherwise clamps to the domain —
@@ -458,6 +500,45 @@ export function escapeDegeneratePoint(srf, targetPt, u, v, curDistSq, Juu, Jvv, 
     : { u: bestDead, v: stepped, distSq: bestDistSq };
 }
 
+// The seed grid of the closest-point search, kept with the control net it was
+// taken from. A search is usually one of hundreds against one surface, and the
+// grid is most of its cost. A kept grid is used only while every number it was
+// made from still reads the same, so a control point or knot moved in place
+// makes a new one.
+const seedGrids = new WeakMap();
+function closestPointSeedGrid(srf, gridU, gridV) {
+  const { degU, degV, knotsU: U, knotsV: V, ctrlNet: net } = srf;
+  const m = net[0].length, n = U.length + V.length + net.length * m * 4;
+  const kept = seedGrids.get(net);
+  let same = !!kept && kept.from.length === n && kept.m === m && kept.gridU === gridU && kept.gridV === gridV && kept.degU === degU && kept.degV === degV;
+  let o = 0;
+  if (same) {
+    const from = kept.from;
+    for (let i = 0; i < U.length && same; i++) if (from[o++] !== U[i]) same = false;
+    for (let i = 0; i < V.length && same; i++) if (from[o++] !== V[i]) same = false;
+    for (let i = 0; i < net.length && same; i++) {
+      const row = net[i];
+      for (let j = 0; j < m; j++, o += 4) {
+        const c = row[j];
+        if (from[o] !== c[0] || from[o + 1] !== c[1] || from[o + 2] !== c[2] || from[o + 3] !== c[3]) { same = false; break; }
+      }
+    }
+    if (same) return kept;
+  }
+  o = 0;
+  const copy = new Float64Array(n);
+  for (let i = 0; i < U.length; i++) copy[o++] = U[i];
+  for (let i = 0; i < V.length; i++) copy[o++] = V[i];
+  for (let i = 0; i < net.length; i++) for (let j = 0; j < m; j++) { const c = net[i][j]; copy[o++] = c[0]; copy[o++] = c[1]; copy[o++] = c[2]; copy[o++] = c[3]; }
+  const uMin = U[0], uMax = U[U.length - 1], vMin = V[0], vMax = V[V.length - 1];
+  const us = new Float64Array(gridU + 1), vs = new Float64Array(gridV + 1);
+  for (let i = 0; i <= gridU; i++) us[i] = uMin + (uMax - uMin) * (i / gridU);
+  for (let j = 0; j <= gridV; j++) vs[j] = vMin + (vMax - vMin) * (j / gridV);
+  const grid = { from: copy, m, gridU, gridV, degU, degV, us, vs, points: surfacePointGrid(srf, us, vs) };
+  seedGrids.set(net, grid);
+  return grid;
+}
+
 // Closest (u, v) on the surface to an arbitrary 3D point. Stage 1: a coarse
 // parameter-space grid search (resolution scales with the control net's
 // size, clamped to [8,24] per direction, so a dense net is not under-seeded).
@@ -494,28 +575,28 @@ export function closestPointOnSurface(srf, targetPt, opts = {}) {
      So every local minimum of the grid is a candidate and the best three are
      each descended from, keeping whichever converges nearest. The extra cost
      falls only on surfaces with more than one candidate. */
-  const cells = [];
-  for (let i = 0; i <= gridU; i++) {
-    const u = uMin + (uMax - uMin) * (i / gridU);
-    for (let j = 0; j <= gridV; j++) {
-      const v = vMin + (vMax - vMin) * (j / gridV);
-      cells.push({ i, j, u, v, d: distSq(surfacePoint(srf, u, v)) });
+  const { us, vs, points } = closestPointSeedGrid(srf, gridU, gridV);
+  const stride = gridV + 1, d2 = new Float64Array(us.length * stride);
+  for (let k = 0, o = 0; k < d2.length; k++, o += 3) {
+    const dx = points[o] - targetPt[0], dy = points[o + 1] - targetPt[1], dz = points[o + 2] - targetPt[2];
+    d2[k] = dx * dx + dy * dy + dz * dz;
+  }
+  const seedAt = (k) => ({ u: us[Math.floor(k / stride)], v: vs[k % stride], d: d2[k] });
+  const seeds = [];
+  for (let i = 0, k = 0; i <= gridU; i++) {
+    // The neighbor past an edge is the cell itself, or across the seam.
+    const up = (i > 0 ? i - 1 : closedU ? gridU - 1 : 0) * stride, down = (i < gridU ? i + 1 : closedU ? 1 : gridU) * stride;
+    for (let j = 0; j <= gridV; j++, k++) {
+      const d = d2[k];
+      if (d <= d2[up + j] && d <= d2[down + j]
+        && d <= d2[i * stride + (j > 0 ? j - 1 : closedV ? gridV - 1 : 0)]
+        && d <= d2[i * stride + (j < gridV ? j + 1 : closedV ? 1 : gridV)]) seeds.push(seedAt(k));
     }
   }
-  const cellAt = (i, j) => {
-    let ii = i, jj = j;
-    if (ii < 0) ii = closedU ? gridU - 1 : 0; else if (ii > gridU) ii = closedU ? 1 : gridU;
-    if (jj < 0) jj = closedV ? gridV - 1 : 0; else if (jj > gridV) jj = closedV ? 1 : gridV;
-    return cells[ii * (gridV + 1) + jj];
-  };
-  const seeds = cells.filter((c) => {
-    const d = c.d;
-    return d <= cellAt(c.i - 1, c.j).d && d <= cellAt(c.i + 1, c.j).d
-      && d <= cellAt(c.i, c.j - 1).d && d <= cellAt(c.i, c.j + 1).d;
-  }).sort((a, b) => a.d - b.d).slice(0, 3);
-  if (!seeds.length) seeds.push(cells.reduce((a, b) => (b.d < a.d ? b : a), cells[0]));
+  seeds.sort((a, b) => a.d - b.d).splice(3);
+  if (!seeds.length) { let best = 0; for (let k = 1; k < d2.length; k++) if (d2[k] < d2[best]) best = k; seeds.push(seedAt(best)); }
   const refineFrom = (seed) => {
-  let u = seed.u, v = seed.v, curDistSq = seed.d;
+  let u = seed.u, v = seed.v, curDistSq = seed.d, at = null;
   for (let iter = 0; iter < 20; iter++) {
     const { point, su, sv } = surfacePointAndPartials(srf, u, v);
     const r = [point[0] - targetPt[0], point[1] - targetPt[1], point[2] - targetPt[2]];
@@ -535,18 +616,30 @@ export function closestPointOnSurface(srf, targetPt, opts = {}) {
     for (let bt = 0, step = 1; bt < 5; bt++, step *= 0.5) {
       const uNext = wrapParam(u + du * step, uMin, uMax, closedU);
       const vNext = wrapParam(v + dv * step, vMin, vMax, closedV);
-      const nextDistSq = distSq(surfacePoint(srf, uNext, vNext));
+      const pNext = surfacePoint(srf, uNext, vNext), nextDistSq = distSq(pNext);
       if (nextDistSq <= curDistSq + 1e-12) {
         didConverge = Math.abs(uNext - u) < 1e-10 && Math.abs(vNext - v) < 1e-10;
-        u = uNext; v = vNext; curDistSq = nextDistSq;
+        u = uNext; v = vNext; curDistSq = nextDistSq; at = { u, v, p: pNext };
         accepted = true;
         break;
       }
     }
     if (!accepted || didConverge) break;
   }
-  return { u, v, point: surfacePoint(srf, u, v), distance: Math.sqrt(curDistSq), distSq: curDistSq };
+  // The point last evaluated at (u, v), when there is one: evaluating it again gives the same numbers.
+  return { u, v, point: at && at.u === u && at.v === v ? at.p : surfacePoint(srf, u, v), distance: Math.sqrt(curDistSq), distSq: curDistSq };
   };
+  /* A start already in the right place. A caller walking a point onto a surface a
+     step at a time knows the (u, v) it found a step ago, and its point is on the
+     surface to within a hair. Descending from there and landing within
+     `near.within` of the target is the answer the grid would give: no other part of
+     the surface can be nearer than a point that is on it. Anything further away is
+     searched for from the grid, as always. */
+  if (opts.near && Number.isFinite(opts.near.u) && Number.isFinite(opts.near.v) && opts.near.within > 0) {
+    const u0 = wrapParam(opts.near.u, uMin, uMax, closedU), v0 = wrapParam(opts.near.v, vMin, vMax, closedV);
+    const got = refineFrom({ u: u0, v: v0, d: distSq(surfacePoint(srf, u0, v0)) });
+    if (got.distSq <= opts.near.within * opts.near.within) return got;
+  }
   let best = null;
   for (const seed of seeds) {
     const got = refineFrom(seed);
@@ -927,7 +1020,8 @@ export function tessellationGridBreaks(srf, uRes, vRes, opts = {}) {
   const uMin = U[0], uMax = U[U.length - 1], vMin = V[0], vMax = V[V.length - 1];
   if (!(uMax > uMin) || !(vMax > vMin)) return null;
   const n = net.length - 1, m = net[0].length - 1;
-  const Pw = net.map((row) => row.map(([x, y, z, w]) => [x * w, y * w, z * w, w]));
+  const nc = m + 1, Pw = new Float64Array((n + 1) * nc * 4);
+  for (let i = 0, o = 0; i <= n; i++) for (let j = 0; j < nc; j++, o += 4) { const c = net[i][j], w = c[3]; Pw[o] = c[0] * w; Pw[o + 1] = c[1] * w; Pw[o + 2] = c[2] * w; Pw[o + 3] = w; }
   let bad = false;
   // Samples persist across refinement passes: a break, once placed, stays.
   // The samples share their parameters along rows and columns, so each u keeps
@@ -943,10 +1037,10 @@ export function tessellationGridBreaks(srf, uRes, vRes, opts = {}) {
     const iu = col.iu, Nu = col.Nu, iv = bv.iv, Nv = bv.Nv;
     let x = 0, y = 0, z = 0, w = 0;
     for (let k = 0; k <= p; k++) {
-      const r = Pw[iu - p + k], a = Nu[k];
-      for (let l = 0; l <= q; l++) {
-        const c = r[iv - q + l], b = a * Nv[l];
-        x += b * c[0]; y += b * c[1]; z += b * c[2]; w += b * c[3];
+      const a = Nu[k];
+      for (let l = 0, o = ((iu - p + k) * nc + iv - q) * 4; l <= q; l++, o += 4) {
+        const b = a * Nv[l];
+        x += b * Pw[o]; y += b * Pw[o + 1]; z += b * Pw[o + 2]; w += b * Pw[o + 3];
       }
     }
     const P = [x / w, y / w, z / w];

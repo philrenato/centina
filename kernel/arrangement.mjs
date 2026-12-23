@@ -131,12 +131,26 @@ function buildPSLG(polylines, weldTolerance, sources) {
   const rawSegs = [];
   polylines.forEach((poly, pi) => {
     for (let i = 0; i < poly.length - 1; i++) {
+      // A step of no length is parallel to every line and "overlaps" any of them:
+      // it would divide segments it is nowhere near.
+      if (Math.hypot(poly[i + 1][0] - poly[i][0], poly[i + 1][1] - poly[i][1]) <= weldTolerance * 1e-3) continue;
       rawSegs.push({ p0: poly[i], p1: poly[i + 1], splitTs: new Set([0, 1]), src: sources ? sources[pi] : null });
     }
   });
 
-  for (let i = 0; i < rawSegs.length; i++) {
-    for (let j = i + 1; j < rawSegs.length; j++) {
+  // Segments whose boxes stand apart cannot meet. A box is grown by how far off a
+  // segment's own line the parallel test still calls a point on it.
+  const count = rawSegs.length, box = new Float64Array(count * 4);
+  rawSegs.forEach(({ p0, p1 }, i) => {
+    const len = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]), m = weldTolerance + 1e-8 * len + weldTolerance * weldTolerance / len;
+    box[4 * i] = Math.min(p0[0], p1[0]) - m; box[4 * i + 1] = Math.max(p0[0], p1[0]) + m;
+    box[4 * i + 2] = Math.min(p0[1], p1[1]) - m; box[4 * i + 3] = Math.max(p0[1], p1[1]) + m;
+  });
+  for (let i = 0; i < count; i++) {
+    const x0 = box[4 * i], x1 = box[4 * i + 1], y0 = box[4 * i + 2], y1 = box[4 * i + 3];
+    for (let j = i + 1; j < count; j++) {
+      const k = 4 * j;
+      if (box[k] > x1 || box[k + 1] < x0 || box[k + 2] > y1 || box[k + 3] < y0) continue;
       const a = rawSegs[i], b = rawSegs[j];
       const hits = segmentIntersections(a.p0, a.p1, b.p0, b.p1, weldTolerance);
       for (const { t, s } of hits) { a.splitTs.add(t); b.splitTs.add(s); }

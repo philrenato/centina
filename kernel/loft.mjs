@@ -396,7 +396,7 @@ export function gordonNetworkSurface(rails, profiles, opts = {}) {
     const uStationsRaw = profiles.map((profile, idx) => {
       const hit = closestPointOnCurve(r0, curveCentroid(profile));
       if (hit.ambiguous) {
-        throw new Error(`gordonNetworkSurface: profile ${idx + 1}'s closest point on rail 1 is AMBIGUOUS (nearly equidistant from rail parameters ${hit.u.toFixed(6)} and ${hit.ambiguousWith.toFixed(6)}) — rail 1 passes near itself more than once, so there is no single station for this profile`);
+        throw Object.assign(new Error(`gordonNetworkSurface: profile ${idx + 1}'s closest point on rail 1 is AMBIGUOUS (nearly equidistant from rail parameters ${hit.u.toFixed(6)} and ${hit.ambiguousWith.toFixed(6)}) — rail 1 passes near itself more than once, so there is no single station for this profile`), { profiles: [idx] });
       }
       return { idx, frac: Math.max(0, Math.min(1, (hit.u - r0u0) / (r0u1 - r0u0))) };
     });
@@ -405,7 +405,7 @@ export function gordonNetworkSurface(rails, profiles, opts = {}) {
     const ordered = uStationsRaw.slice().sort((a, b) => a.frac - b.frac);
     for (let i = 1; i < ordered.length; i++) {
       if (ordered[i].frac - ordered[i - 1].frac < 1e-6) {
-        throw new Error(`gordonNetworkSurface: profile ${ordered[i - 1].idx + 1} and profile ${ordered[i].idx + 1} both station at (nearly) the same rail-direction position — two cross-sections can't occupy the same station; reposition one of them`);
+        throw Object.assign(new Error(`gordonNetworkSurface: profile ${ordered[i - 1].idx + 1} and profile ${ordered[i].idx + 1} both station at (nearly) the same rail-direction position — two cross-sections can't occupy the same station; reposition one of them`), { profiles: [ordered[i - 1].idx, ordered[i].idx] });
       }
     }
     uStations = ordered.map((s) => s.frac);

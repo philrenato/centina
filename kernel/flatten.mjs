@@ -112,29 +112,43 @@ export function weldTriangulation(triangles, tolerance = null) {
   const tol = tolerance != null ? tolerance : Math.max(1e-12, 1e-9 * Math.max(diag, 1));
   const cell = Math.max(tol * 4, 1e-12);
 
-  const buckets = new Map();
+  // Points filed by cell: a hash table of chains, each chain in insertion
+  // order, a chain's entries told apart by the cell they carry. A coincident
+  // pair can straddle a cell boundary, so every cell the tolerance box touches
+  // is read, lowest first, and the first match wins.
+  let bits = 4; while ((1 << bits) < allPts.length) bits++;
+  const mask = (1 << bits) - 1;
+  const head = new Int32Array(mask + 1).fill(-1), tail = new Int32Array(mask + 1).fill(-1);
+  const next = new Int32Array(allPts.length).fill(-1), cells = new Float64Array(allPts.length * 3);
+  const slot = (x, y, z) => {
+    let h = Math.imul(x | 0, 73856093) ^ Math.imul(y | 0, 19349663) ^ Math.imul(z | 0, 83492791);
+    h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d);
+    return (h ^ (h >>> 13)) & mask;
+  };
   const positions = [];
   const indexOf = (p) => {
-    const bx = Math.floor(p[0] / cell), by = Math.floor(p[1] / cell), bz = Math.floor(p[2] / cell);
-    // Search the 27 neighboring cells, not just the containing one — a pair
-    // of coincident points can straddle a cell boundary.
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dz = -1; dz <= 1; dz++) {
-          const list = buckets.get(`${bx + dx},${by + dy},${bz + dz}`);
-          if (!list) continue;
-          for (const idx of list) {
-            const q = positions[idx];
-            if (Math.abs(q[0] - p[0]) <= tol && Math.abs(q[1] - p[1]) <= tol && Math.abs(q[2] - p[2]) <= tol) return idx;
-          }
+    const px = p[0], py = p[1], pz = p[2];
+    const bx = Math.floor(px / cell), by = Math.floor(py / cell), bz = Math.floor(pz / cell);
+    if (Number.isFinite(bx + by + bz)) {
+      const near = (t, b, d) => Math.floor((t + d * (tol * 1.000001 + Math.abs(t) * 5e-16)) / cell) === b; // the box stays in this cell on that side
+      const x0 = near(px, bx, -1) ? 0 : -1, x1 = near(px, bx, 1) ? 0 : 1;
+      const y0 = near(py, by, -1) ? 0 : -1, y1 = near(py, by, 1) ? 0 : 1;
+      const z0 = near(pz, bz, -1) ? 0 : -1, z1 = near(pz, bz, 1) ? 0 : 1;
+      for (let dx = x0; dx <= x1; dx++) for (let dy = y0; dy <= y1; dy++) for (let dz = z0; dz <= z1; dz++) {
+        const x = bx + dx, y = by + dy, z = bz + dz;
+        for (let idx = head[slot(x, y, z)]; idx >= 0; idx = next[idx]) {
+          if (cells[idx * 3] !== x || cells[idx * 3 + 1] !== y || cells[idx * 3 + 2] !== z) continue;
+          const q = positions[idx];
+          if (Math.abs(q[0] - px) <= tol && Math.abs(q[1] - py) <= tol && Math.abs(q[2] - pz) <= tol) return idx;
         }
       }
     }
     const idx = positions.length;
-    positions.push([p[0], p[1], p[2]]);
-    const key = `${bx},${by},${bz}`;
-    if (!buckets.has(key)) buckets.set(key, []);
-    buckets.get(key).push(idx);
+    positions.push([px, py, pz]);
+    cells[idx * 3] = bx; cells[idx * 3 + 1] = by; cells[idx * 3 + 2] = bz;
+    const h = slot(bx, by, bz);
+    if (head[h] < 0) head[h] = idx; else next[tail[h]] = idx;
+    tail[h] = idx;
     return idx;
   };
 
@@ -179,49 +193,74 @@ export function dropDegenerateFaces(mesh) {
 
 // Topology
 
-// Edge/boundary/component structure of an indexed triangle mesh. Shared by
-// the validity check, the distortion metrics, and a future ARAP — one
-// definition, never re-derived per caller.
-export function buildMeshTopology(positions, faces) {
-  const edgeFaces = new Map(); // "i|j" -> [faceIndex, ...]
-  for (let f = 0; f < faces.length; f++) {
-    const [a, b, c] = faces[f];
-    for (const [x, y] of [[a, b], [b, c], [c, a]]) {
-      const key = edgeKey(x, y);
-      if (!edgeFaces.has(key)) edgeFaces.set(key, []);
-      edgeFaces.get(key).push(f);
+// The unique edges of a triangle list as flat arrays, in the order the faces
+// first name them: edge e joins from[e] < to[e], corner k of face f starts edge
+// edgeOf[3f + k], and edge e's faces are face[start[e] .. start[e + 1]), in
+// face order. Everything below that asks about edges reads this one table.
+export function meshEdgeTable(faces) {
+  const nc = faces.length * 3;
+  let bits = 4; while ((1 << bits) < nc) bits++;
+  const mask = (1 << bits) - 1;
+  const head = new Int32Array(mask + 1).fill(-1), chain = new Int32Array(nc);
+  const from = new Int32Array(nc), to = new Int32Array(nc), edgeOf = new Int32Array(nc);
+  let count = 0;
+  for (let f = 0, c = 0; f < faces.length; f++) {
+    const tri = faces[f];
+    for (let k = 0; k < 3; k++, c++) {
+      const x = tri[k], y = tri[k === 2 ? 0 : k + 1];
+      const a = x < y ? x : y, b = x < y ? y : x;
+      let h = Math.imul(a, 0x9e3779b1) ^ Math.imul(b, 0x85ebca6b);
+      h = (h ^ (h >>> 15)) & mask;
+      let e = head[h];
+      while (e >= 0 && (from[e] !== a || to[e] !== b)) e = chain[e];
+      if (e < 0) { e = count++; from[e] = a; to[e] = b; chain[e] = head[h]; head[h] = e; }
+      edgeOf[c] = e;
     }
   }
+  const start = new Int32Array(count + 1), face = new Int32Array(nc);
+  for (let c = 0; c < nc; c++) start[edgeOf[c] + 1]++;
+  for (let e = 0; e < count; e++) start[e + 1] += start[e];
+  const at = start.slice();
+  for (let c = 0; c < nc; c++) face[at[edgeOf[c]]++] = (c / 3) | 0;
+  return { count, from, to, edgeOf, start, face };
+}
+
+// Edge/boundary/component structure of an indexed triangle mesh. Shared by
+// the validity check, the distortion metrics, and a future ARAP — one
+// definition, never re-derived per caller. `table` is meshEdgeTable's; the
+// string-keyed `edgeFaces` is made from it the first time it is asked for.
+export function buildMeshTopology(positions, faces) {
+  const table = meshEdgeTable(faces);
+  const { count, from, to, edgeOf, start: first, face } = table;
   const nonManifoldEdges = [];
   const boundaryEdges = [];
-  const edges = [];
-  for (const [key, fs] of edgeFaces) {
-    const [a, b] = key.split('|').map(Number);
-    edges.push([a, b]);
-    if (fs.length > 2) nonManifoldEdges.push([a, b, fs.length]);
-    else if (fs.length === 1) boundaryEdges.push([a, b]);
+  const edges = new Array(count);
+  for (let e = 0; e < count; e++) {
+    const a = from[e], b = to[e], n = first[e + 1] - first[e];
+    edges[e] = [a, b];
+    if (n > 2) nonManifoldEdges.push([a, b, n]);
+    else if (n === 1) boundaryEdges.push([a, b]);
   }
   const boundaryVertices = new Set();
   for (const [a, b] of boundaryEdges) { boundaryVertices.add(a); boundaryVertices.add(b); }
 
   // Connected components over faces (adjacency through shared edges) — a
   // parametrization is only well posed on one connected piece at a time.
-  const seen = new Uint8Array(faces.length);
   let componentCount = 0;
   const componentOfFace = new Int32Array(faces.length).fill(-1);
+  const stack = new Int32Array(faces.length);
   for (let start = 0; start < faces.length; start++) {
-    if (seen[start]) continue;
-    componentCount++;
-    const id = componentCount - 1;
-    const stack = [start];
-    seen[start] = 1;
-    while (stack.length) {
-      const f = stack.pop();
-      componentOfFace[f] = id;
-      const [a, b, c] = faces[f];
-      for (const [x, y] of [[a, b], [b, c], [c, a]]) {
-        for (const g of edgeFaces.get(edgeKey(x, y))) {
-          if (!seen[g]) { seen[g] = 1; stack.push(g); }
+    if (componentOfFace[start] >= 0) continue;
+    const id = componentCount++;
+    let top = 0;
+    stack[top++] = start;
+    componentOfFace[start] = id;
+    while (top) {
+      const f = stack[--top];
+      for (let c = f * 3; c < f * 3 + 3; c++) {
+        for (let k = first[edgeOf[c]]; k < first[edgeOf[c] + 1]; k++) {
+          const g = face[k];
+          if (componentOfFace[g] < 0) { componentOfFace[g] = id; stack[top++] = g; }
         }
       }
     }
@@ -231,8 +270,17 @@ export function buildMeshTopology(positions, faces) {
   const usedVertices = new Set();
   for (const [a, b, c] of faces) { usedVertices.add(a); usedVertices.add(b); usedVertices.add(c); }
 
+  let byKey = null;
   return {
-    edges, edgeFaces, boundaryEdges, boundaryVertices,
+    edges, table, boundaryEdges, boundaryVertices,
+    // "i|j" -> [faceIndex, ...], edges in the table's order.
+    get edgeFaces() {
+      if (!byKey) {
+        byKey = new Map();
+        for (let e = 0; e < count; e++) byKey.set(edgeKey(from[e], to[e]), Array.from(face.subarray(first[e], first[e + 1])));
+      }
+      return byKey;
+    },
     nonManifoldEdges, componentCount, componentOfFace,
     usedVertices, vertexCount: positions.length, faceCount: faces.length,
   };
@@ -451,18 +499,54 @@ function choleskyNormalSolve(triplets, rhs, nCols, maxEnvelope) {
       for (let c = rp[r]; c < rp[r + 1]; c++) { const pc = pos[ri[c]]; if (pc <= pa) env[off[pa] + pc] += va * rv[c]; }
     }
   }
-  for (let i = 0; i < nCols; i++) {
-    const fi = first[i], oi = off[i];
-    for (let j = fi; j < i; j++) {
-      const oj = off[j], lo = fi > first[j] ? fi : first[j];
-      let sum = env[oi + j];
-      for (let k = lo; k < j; k++) sum -= env[oi + k] * env[oj + k];
-      env[oi + j] = sum / env[oj + j];
+  // Four rows at a time, against two earlier rows at once. Entries of different
+  // rows in one column are independent, so their sums run side by side; each is
+  // still taken in its own order, so every entry is the same to the last bit as
+  // one row at a time, and the processor is not left waiting on a single chain
+  // of additions.
+  const entry = (i, j, to) => { // N[i][j] less L[i][k] L[j][k] for k below `to`
+    const oi = off[i] | 0, oj = off[j] | 0;
+    let sum = env[oi + j];
+    for (let k = first[i] > first[j] ? first[i] : first[j]; k < to; k++) sum -= env[oi + k] * env[oj + k];
+    return sum;
+  };
+  const single = (row, j0, j1) => {
+    const oi = off[row] | 0;
+    for (let j = first[row] > j0 ? first[row] : j0; j < j1; j++) env[oi + j] = entry(row, j, j) / env[off[j] + j];
+  };
+  for (let i = 0; i < nCols; i += 4) {
+    const rows = Math.min(4, nCols - i);
+    let common = first[i], least = first[i];
+    for (let r = 1; r < rows; r++) { const f = first[i + r]; if (f > common) common = f; if (f < least) least = f; }
+    if (rows < 4 || common > i) common = i; // no columns the four share
+    for (let r = 0; r < rows; r++) single(i + r, least, common);
+    const o0 = off[i] | 0, o1 = off[i + 1] | 0, o2 = off[i + 2] | 0, o3 = off[i + 3] | 0;
+    let j = common;
+    for (; j + 1 < i; j += 2) {
+      const p = off[j] | 0, q = off[j + 1] | 0, fq = first[j + 1];
+      const lo = Math.min(j, Math.max(common, first[j], fq));
+      let a0 = entry(i, j, lo), a1 = entry(i + 1, j, lo), a2 = entry(i + 2, j, lo), a3 = entry(i + 3, j, lo);
+      let b0 = entry(i, j + 1, lo), b1 = entry(i + 1, j + 1, lo), b2 = entry(i + 2, j + 1, lo), b3 = entry(i + 3, j + 1, lo);
+      for (let k = lo; k < j; k++) {
+        const l = env[p + k], m = env[q + k], x0 = env[o0 + k], x1 = env[o1 + k], x2 = env[o2 + k], x3 = env[o3 + k];
+        a0 -= x0 * l; a1 -= x1 * l; a2 -= x2 * l; a3 -= x3 * l;
+        b0 -= x0 * m; b1 -= x1 * m; b2 -= x2 * m; b3 -= x3 * m;
+      }
+      const d = env[p + j], e = env[q + j + 1];
+      a0 /= d; a1 /= d; a2 /= d; a3 /= d;
+      env[o0 + j] = a0; env[o1 + j] = a1; env[o2 + j] = a2; env[o3 + j] = a3;
+      if (fq <= j) { const l = env[q + j]; b0 -= a0 * l; b1 -= a1 * l; b2 -= a2 * l; b3 -= a3 * l; }
+      env[o0 + j + 1] = b0 / e; env[o1 + j + 1] = b1 / e; env[o2 + j + 1] = b2 / e; env[o3 + j + 1] = b3 / e;
     }
-    let d = env[oi + i];
-    for (let k = fi; k < i; k++) d -= env[oi + k] * env[oi + k];
-    if (!(d > 0)) return null;
-    env[oi + i] = Math.sqrt(d);
+    for (; j < i; j++) for (let r = 0; r < 4; r++) single(i + r, j, j + 1);
+    for (let row = i; row < i + rows; row++) {
+      single(row, i, row);
+      const oi = off[row];
+      let d = env[oi + row];
+      for (let k = first[row]; k < row; k++) d -= env[oi + k] * env[oi + k];
+      if (!(d > 0)) return null;
+      env[oi + row] = Math.sqrt(d);
+    }
   }
   for (let i = 0; i < nCols; i++) {
     const oi = off[i];
@@ -2108,4 +2192,197 @@ export function layoutBoundaryLoops(faces, uv) {
   }
   loops.sort((p, q) => Math.abs(q.area) - Math.abs(p.area));
   return loops;
+}
+
+// Where the outline of a layout crosses itself: one [x, y] per crossing of two
+// boundary edges that share no vertex. A piece whose outline crosses covers
+// part of itself, so it cannot be cut from one sheet. No triangle need be
+// reversed for that: a ramp of more than one turn has a true flat pattern that
+// overlaps. Touching is not crossing.
+export function layoutOutlineCrossings(faces, uv) {
+  const segs = [];
+  for (const loop of layoutBoundaryLoops(faces, uv)) {
+    const n = loop.vertices.length;
+    for (let i = 0; i < n; i++) segs.push({ a: loop.vertices[i], b: loop.vertices[(i + 1) % n], p: loop.uv[i], q: loop.uv[(i + 1) % n] });
+  }
+  for (const s of segs) { s.x0 = Math.min(s.p[0], s.q[0]); s.x1 = Math.max(s.p[0], s.q[0]); s.y0 = Math.min(s.p[1], s.q[1]); s.y1 = Math.max(s.p[1], s.q[1]); }
+  segs.sort((s, t) => s.x0 - t.x0);
+  const out = [];
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    for (let j = i + 1; j < segs.length && segs[j].x0 <= s.x1; j++) {
+      const t = segs[j];
+      if (t.y0 > s.y1 || t.y1 < s.y0 || s.a === t.a || s.a === t.b || s.b === t.a || s.b === t.b) continue;
+      const dx = s.q[0] - s.p[0], dy = s.q[1] - s.p[1], ex = t.q[0] - t.p[0], ey = t.q[1] - t.p[1];
+      const det = dx * ey - dy * ex;
+      if (Math.abs(det) <= 1e-12 * Math.hypot(dx, dy) * Math.hypot(ex, ey)) continue;
+      const gx = t.p[0] - s.p[0], gy = t.p[1] - s.p[1];
+      const a = (gx * ey - gy * ex) / det, b = (gx * dy - gy * dx) / det, e = 1e-7;
+      if (a > e && a < 1 - e && b > e && b < 1 - e) out.push([s.p[0] + a * dx, s.p[1] + a * dy]);
+    }
+  }
+  return out;
+}
+
+// A layout with no reversed triangle (Smith and Schaefer 2015). It starts from
+// Tutte's layout, the boundary on a circle and every inner vertex at the mean
+// of its neighbors, which reverses nothing on a disk, and lowers the symmetric
+// Dirichlet energy
+//   sum over triangles of area * (|J|^2 + |J^-1|^2)
+// whose value runs away as a triangle closes; each step also stops short of the
+// first triangle it would close, so none is ever crossed. The energy is 4 times
+// the area at an isometry. Steps are L-BFGS on top of the cotangent Laplacian.
+//
+// Returns { uv, iterations, energy } with the layout turned and scaled only by
+// what the energy asks, or null when the mesh is not one disk or Tutte's layout
+// cannot hold a triangle open in floating point.
+export function injectiveLayout(positions, faces, opts = {}) {
+  const rounds = opts.iterations ?? 300, memory = 8, tol = opts.tolerance ?? 1e-5;
+  const nV = positions.length, nF = faces.length;
+  let loops;
+  try { loops = layoutBoundaryLoops(faces, positions); } catch { return null; }
+  if (loops.length !== 1) return null;
+  const rim = loops[0].vertices, onRim = new Uint8Array(nV);
+  for (const v of rim) { if (onRim[v]) return null; onRim[v] = 1; }
+  const area = new Float64Array(nF), G = new Float64Array(6 * nF);
+  const nbr = Array.from({ length: nV }, () => new Map());
+  let total = 0;
+  for (let f = 0; f < nF; f++) {
+    const vs = faces[f], fr = triangleLocalFrame(positions[vs[0]], positions[vs[1]], positions[vs[2]]);
+    if (!fr || !(fr.y3 > 0)) return null;
+    area[f] = 0.5 * fr.twoArea; total += area[f];
+    const i00 = 1 / fr.x2, i01 = -fr.x3 / (fr.x2 * fr.y3), i11 = 1 / fr.y3;
+    G.set([-i00, -(i01 + i11), i00, i01, 0, i11], 6 * f);
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {
+      const w = area[f] * (G[6 * f + 2 * i] * G[6 * f + 2 * j] + G[6 * f + 2 * i + 1] * G[6 * f + 2 * j + 1]);
+      nbr[vs[i]].set(vs[j], (nbr[vs[i]].get(vs[j]) || 0) + w);
+    }
+  }
+  const used = [];
+  for (let v = 0; v < nV; v++) if (nbr[v].size) used.push(v);
+  // A symmetric positive definite system over `free`: banded Cholesky where the
+  // band allows, else conjugate gradient.
+  const system = (free, weight) => {
+    const keep = new Uint8Array(nV), rowStart = new Int32Array(nV + 1), diag = new Float64Array(nV), col = [], val = [];
+    for (const v of free) keep[v] = 1;
+    for (let v = 0; v < nV; v++) {
+      rowStart[v] = col.length;
+      if (keep[v]) for (const w of nbr[v].keys()) if (keep[w]) { const x = weight(v, w); col.push(w); val.push(x); if (w === v) diag[v] = x; }
+    }
+    rowStart[nV] = col.length;
+    const band = arapBandFactor(free, rowStart, col, val, nV, opts.bandWork ?? 3e9);
+    if (band) return (rhs, x) => band.solve(rhs, x);
+    const r = new Float64Array(nV), z = new Float64Array(nV), p = new Float64Array(nV), Ap = new Float64Array(nV);
+    return (rhs, x) => {
+      x.fill(0);
+      let rz = 0, stop = 0;
+      for (const v of free) { r[v] = rhs[v]; z[v] = r[v] / diag[v]; p[v] = z[v]; rz += r[v] * z[v]; stop += r[v] * r[v]; }
+      stop *= 1e-14;
+      for (let it = 0; it < 4000; it++) {
+        let rr = 0, pAp = 0;
+        for (const v of free) rr += r[v] * r[v];
+        if (!(rr > stop)) break;
+        for (const v of free) { let t = 0; for (let k = rowStart[v]; k < rowStart[v + 1]; k++) t += val[k] * p[col[k]]; Ap[v] = t; pAp += t * p[v]; }
+        const a = rz / pAp;
+        let next = 0;
+        for (const v of free) { x[v] += a * p[v]; r[v] -= a * Ap[v]; z[v] = r[v] / diag[v]; next += r[v] * z[v]; }
+        const b = next / rz; rz = next;
+        for (const v of free) p[v] = z[v] + b * p[v];
+      }
+    };
+  };
+  // Tutte: the rim on a circle of the piece's own area, spaced by its length.
+  const X = new Float64Array(nV), Y = new Float64Array(nV), R = Math.sqrt(total / Math.PI);
+  const len = [0];
+  for (let i = 0; i < rim.length; i++) len.push(len[i] + len3(sub3(positions[rim[(i + 1) % rim.length]], positions[rim[i]])));
+  rim.forEach((v, i) => { const a = 2 * Math.PI * len[i] / len[rim.length]; X[v] = R * Math.cos(a); Y[v] = R * Math.sin(a); });
+  const inner = used.filter((v) => !onRim[v]);
+  if (inner.length) {
+    const solve = system(inner, (v, w) => (v === w ? nbr[v].size - 1 : -1));
+    for (const P of [X, Y]) {
+      const b = new Float64Array(nV), x = new Float64Array(nV);
+      for (const v of inner) for (const w of nbr[v].keys()) if (onRim[w]) b[v] += P[w];
+      solve(b, x);
+      for (const v of inner) P[v] = x[v];
+    }
+  }
+  const J = (f, A, B) => {
+    const vs = faces[f];
+    let a = 0, b = 0, c = 0, d = 0;
+    for (let k = 0; k < 3; k++) { const g0 = G[6 * f + 2 * k], g1 = G[6 * f + 2 * k + 1], v = vs[k]; a += A[v] * g0; b += A[v] * g1; c += B[v] * g0; d += B[v] * g1; }
+    return [a, b, c, d];
+  };
+  const energy = (A, B) => {
+    let e = 0;
+    for (let f = 0; f < nF; f++) { const [a, b, c, d] = J(f, A, B), det = a * d - b * c; if (!(det > 0)) return Infinity; e += area[f] * (a * a + b * b + c * c + d * d) * (1 + 1 / (det * det)); }
+    return e;
+  };
+  let e = energy(X, Y);
+  if (!Number.isFinite(e)) return null;
+  const free = used.slice(1), solveL = system(free, (v, w) => nbr[v].get(w));
+  const grad = (A, B, gx, gy) => {
+    gx.fill(0); gy.fill(0);
+    for (let f = 0; f < nF; f++) {
+      const [a, b, c, d] = J(f, A, B), det = a * d - b * c, n2 = a * a + b * b + c * c + d * d;
+      const s = 2 * area[f] * (1 + 1 / (det * det)), t = 2 * area[f] * n2 / (det * det * det), vs = faces[f];
+      const pa = s * a - t * d, pb = s * b + t * c, pc = s * c + t * b, pd = s * d - t * a;
+      for (let k = 0; k < 3; k++) { const g0 = G[6 * f + 2 * k], g1 = G[6 * f + 2 * k + 1], v = vs[k]; gx[v] += pa * g0 + pb * g1; gy[v] += pc * g0 + pd * g1; }
+    }
+    gx[used[0]] = 0; gy[used[0]] = 0;
+  };
+  // The largest step before any triangle closes: the first positive root of its
+  // determinant along the step, a quadratic.
+  const reach = (dx, dy) => {
+    let best = Infinity;
+    for (let f = 0; f < nF; f++) {
+      const [a, b, c, d] = J(f, X, Y), [p, q, r, s] = J(f, dx, dy);
+      const C = a * d - b * c, B = a * s + p * d - b * r - q * c, A = p * s - q * r;
+      let t = Infinity;
+      if (Math.abs(A) < 1e-300) { if (B < 0) t = -C / B; } else {
+        const D = B * B - 4 * A * C;
+        if (D >= 0) { const m = -0.5 * (B + (B >= 0 ? 1 : -1) * Math.sqrt(D)); for (const root of [m / A, m !== 0 ? C / m : Infinity]) if (root > 0 && root < t) t = root; }
+      }
+      if (t < best) best = t;
+    }
+    return best;
+  };
+  const dot = (a, b, c, d) => { let s = 0; for (const v of free) s += a[v] * c[v] + b[v] * d[v]; return s; };
+  let gx = new Float64Array(nV), gy = new Float64Array(nV);
+  grad(X, Y, gx, gy);
+  const past = [];
+  let it = 0, small = 0;
+  for (; it < rounds && small < 3; it++) {
+    const qx = gx.slice(), qy = gy.slice(), al = [];
+    for (let k = past.length - 1; k >= 0; k--) { const h = past[k], a = h.rho * dot(h.sx, h.sy, qx, qy); al[k] = a; for (const v of free) { qx[v] -= a * h.yx[v]; qy[v] -= a * h.yy[v]; } }
+    const dx = new Float64Array(nV), dy = new Float64Array(nV);
+    solveL(qx, dx); solveL(qy, dy);
+    const scale = past.length ? past[past.length - 1].scale : 0.25;
+    for (const v of free) { dx[v] *= scale; dy[v] *= scale; }
+    past.forEach((h, k) => { const b = h.rho * dot(h.yx, h.yy, dx, dy); for (const v of free) { dx[v] += (al[k] - b) * h.sx[v]; dy[v] += (al[k] - b) * h.sy[v]; } });
+    for (const v of free) { dx[v] = -dx[v]; dy[v] = -dy[v]; }
+    const slope = dot(gx, gy, dx, dy);
+    if (!(slope < 0)) { if (!past.length) break; past.length = 0; continue; }
+    let t = Math.min(1, 0.9 * reach(dx, dy)), nx, ny, ne = Infinity;
+    for (let k = 0; k < 40; k++, t /= 2) {
+      nx = X.slice(); ny = Y.slice();
+      for (const v of free) { nx[v] += t * dx[v]; ny[v] += t * dy[v]; }
+      ne = energy(nx, ny);
+      if (ne <= e + 1e-4 * t * slope) break;
+    }
+    if (!(ne < e)) { if (!past.length) break; past.length = 0; continue; }
+    const hx = new Float64Array(nV), hy = new Float64Array(nV);
+    grad(nx, ny, hx, hy);
+    const sx = nx.map((v, i) => v - X[i]), sy = ny.map((v, i) => v - Y[i]), yx = hx.map((v, i) => v - gx[i]), yy = hy.map((v, i) => v - gy[i]);
+    const sY = dot(sx, sy, yx, yy);
+    if (sY > 0) {
+      let sLs = 0;
+      for (const v of free) for (const [w, x] of nbr[v]) sLs += x * (sx[v] * sx[w] + sy[v] * sy[w]);
+      past.push({ sx, sy, yx, yy, rho: 1 / sY, scale: sLs / sY });
+      if (past.length > memory) past.shift();
+    }
+    small = e - ne < tol * e ? small + 1 : 0;
+    X.set(nx); Y.set(ny); gx = hx; gy = hy; e = ne;
+  }
+  const uv = positions.map((_, v) => [X[v], Y[v]]);
+  return uv.every((p) => Number.isFinite(p[0]) && Number.isFinite(p[1])) ? { uv, iterations: it, energy: e } : null;
 }

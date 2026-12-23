@@ -32,7 +32,7 @@
 // same pair and the same measurement.
 import { fitCurveToPoints, maxDeviationFromCurve } from './fitcurve.mjs';
 import { surfacePoint } from './surface.mjs';
-import { curvePoint } from './curve.mjs';
+import { curvePoint, reverseCurve } from './curve.mjs';
 
 // Above this turn between the incoming and outgoing segment, a loop vertex is
 // a corner. In radians, and it is a shape question rather than a tolerance
@@ -116,6 +116,59 @@ function pcurveEdgeConsistency(srf, pcurve, edge, samples = 64) {
   return maxDeviationFromCurve(imaged, edge);
 }
 
+// A side of the loop given by its two ends alone is straight in (u, v), and on
+// a curved surface its image is not the chord between them (the end of a
+// cylinder's side is an arc). Such a side is halved in (u, v) until every
+// midpoint lies within the tolerance of its own chord, so the edge fitted to it
+// lies on the surface.
+function alongSurface(srf, a, b, tolerance, depth = 0) {
+  const m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  const A = surfacePoint(srf, a[0], a[1]), B = surfacePoint(srf, b[0], b[1]), M = surfacePoint(srf, m[0], m[1]);
+  const off = Math.hypot(M[0] - (A[0] + B[0]) / 2, M[1] - (A[1] + B[1]) / 2, M[2] - (A[2] + B[2]) / 2);
+  // The first halvings are unconditional: an S bend crosses its chord at the middle.
+  if (depth >= 8 || (depth >= 2 && off <= tolerance)) return [a, b];
+  return [...alongSurface(srf, a, m, tolerance, depth + 1).slice(0, -1), ...alongSurface(srf, m, b, tolerance, depth + 1)];
+}
+function sampledSide(srf, run, tolerance) {
+  if (run.length !== 2) return run;
+  const dense = alongSurface(srf, run[0], run[1], tolerance);
+  const A = surfacePoint(srf, run[0][0], run[0][1]), B = surfacePoint(srf, run[1][0], run[1][1]);
+  const d = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], L2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+  const straight = dense.every(([u, v]) => {
+    const q = surfacePoint(srf, u, v);
+    const t = L2 > 0 ? ((q[0] - A[0]) * d[0] + (q[1] - A[1]) * d[1] + (q[2] - A[2]) * d[2]) / L2 : 0;
+    return Math.hypot(q[0] - A[0] - t * d[0], q[1] - A[1] - t * d[1], q[2] - A[2] - t * d[2]) <= tolerance;
+  });
+  return straight ? run : dense;
+}
+
+// A side of the loop that runs one whole side of the surface's domain is that
+// boundary curve itself: the control points of the outer row or column, exact
+// however long or kinked, with the pcurve a line on the same parameter. Null
+// for any other run. A side collapsed to a point has no edge to give.
+function domainSide(srf, run, tolerance) {
+  if (run.length !== 2) return null;
+  const U = srf.knotsU, V = srf.knotsV, net = srf.ctrlNet;
+  const dom = [[U[0], U[U.length - 1]], [V[0], V[V.length - 1]]];
+  const same = (x, y, k) => Math.abs(x - y) <= (dom[k][1] - dom[k][0]) * 1e-9;
+  for (const fixed of [0, 1]) {
+    const along = 1 - fixed, [a, b] = run;
+    const end = [0, 1].find((e) => same(a[fixed], dom[fixed][e], fixed) && same(b[fixed], dom[fixed][e], fixed));
+    if (end === undefined) continue;
+    const up = same(a[along], dom[along][0], along) && same(b[along], dom[along][1], along);
+    if (!up && !(same(a[along], dom[along][1], along) && same(b[along], dom[along][0], along))) continue;
+    const i = end * ((fixed === 0 ? net.length : net[0].length) - 1);
+    const row = fixed === 0 ? net[i] : net.map((r) => r[i]);
+    let edge = { degree: fixed === 0 ? srf.degV : srf.degU, knots: (fixed === 0 ? V : U).slice(), ctrlPts: row.map((q) => q.slice()) };
+    if (row.every((q) => Math.hypot(q[0] - row[0][0], q[1] - row[0][1], q[2] - row[0][2]) <= tolerance)) return null;
+    if (!up) edge = reverseCurve(edge);
+    const t0 = edge.knots[0], t1 = edge.knots[edge.knots.length - 1];
+    const pcurve = { degree: 1, knots: [t0, t0, t1, t1], ctrlPts: [[a[0], a[1], 0, 1], [b[0], b[1], 0, 1]] };
+    return { pcurve, edge };
+  }
+  return null;
+}
+
 // opts: { tolerance, cornerAngle, consistencySamples }
 // Returns { ok, runs, stats } where each run is
 //   { pcurve, edge, tolerance, kind, pcurveDeviation, edgeDeviation, consistency }
@@ -133,8 +186,15 @@ export function fitTrimLoop(srf, uv, opts = {}) {
 
   const runs = [];
   let worstPcurve = 0, worstEdge = 0, worstConsistency = 0, exactRuns = 0;
-  for (const runUV of runsUV) {
-    if (runUV.length < 2) continue;
+  for (const run of runsUV) {
+    if (run.length < 2) continue;
+    const side = domainSide(srf, run, tolerance);
+    if (side) {
+      exactRuns++;
+      runs.push({ ...side, tolerance, kind: 'boundary', pcurveDeviation: 0, edgeDeviation: 0, consistency: 0 });
+      continue;
+    }
+    const runUV = sampledSide(srf, run, tolerance);
     // Exact endpoints, always. A fitted run has to start and end exactly
     // where its neighbors do, or the loop does not close and OpenNURBS
     // rejects it for not joining — a gap at a shared corner is a naked edge

@@ -75,7 +75,7 @@
 // is bit-for-bit identical to the sum over the input, and test/seam.test.mjs
 // asserts exact equality rather than a tolerance.
 
-import { buildMeshTopology, weldTriangulation, flattenLSCM, dropDegenerateFaces, flatteningDistortion, arapRefine, balancedLayoutScale, principalStrains } from './flatten.mjs';
+import { buildMeshTopology, weldTriangulation, flattenLSCM, dropDegenerateFaces, flatteningDistortion, arapRefine, balancedLayoutScale, principalStrains, injectiveLayout, layoutOutlineCrossings } from './flatten.mjs';
 import { tessellateTrimmedSurface } from './trimtess.mjs';
 
 // Helpers
@@ -151,19 +151,14 @@ export function boundaryComponents(topo) {
 // faces? For a closed surface this distinguishes an orientable torus from a
 // Klein bottle; it also fails for an orientable mesh wound inconsistently.
 // The refusal message in cutToDisk names both readings.
-function isConsistentlyOriented(faces, edgeFaces) {
-  const seen = new Set();
-  for (const [a, b, c] of faces) {
-    for (const [x, y] of [[a, b], [b, c], [c, a]]) {
-      const dir = `${x}>${y}`;
-      if (seen.has(dir)) return false; // the same half-edge used twice
-      seen.add(dir);
+function isConsistentlyOriented(faces, { count, from, edgeOf }) {
+  const ways = new Uint8Array(count); // bit 1: named low to high, bit 2: high to low
+  for (let f = 0; f < faces.length; f++) {
+    for (let k = 0; k < 3; k++) {
+      const e = edgeOf[f * 3 + k], way = faces[f][k] === from[e] ? 1 : 2;
+      if (ways[e] & way) return false; // the same half-edge used twice
+      ways[e] |= way;
     }
-  }
-  for (const [key, fs] of edgeFaces) {
-    if (fs.length !== 2) continue;
-    const [a, b] = keyEnds(key);
-    if (!(seen.has(`${a}>${b}`) && seen.has(`${b}>${a}`))) return false;
   }
   return true;
 }
@@ -199,7 +194,7 @@ export function describeMeshTopology(positions, faces) {
   }
   const bComps = boundaryComponents(topo);
   const chi = topo.usedVertices.size - topo.edges.length + topo.faceCount;
-  const oriented = isConsistentlyOriented(faces, topo.edgeFaces);
+  const oriented = isConsistentlyOriented(faces, topo.table);
   // chi = 2 - 2g - b, so g = (2 - b - chi) / 2. Only meaningful for an
   // orientable surface; reported as null otherwise rather than guessed.
   const genusTwice = 2 - bComps.length - chi;
@@ -232,9 +227,13 @@ export function cutMeshAlongEdges(positions, faces, cutEdgeKeys) {
   const cut = cutEdgeKeys instanceof Set ? cutEdgeKeys : new Set(cutEdgeKeys);
   if (!cut.size) throw new Error('cutMeshAlongEdges: no edges given to cut');
 
+  // Vertices touched by a cut, and the faces of every edge at one of them.
+  const touched = new Set();
+  for (const key of cut) { const [a, b] = keyEnds(key); touched.add(a); touched.add(b); }
   const edgeFaces = new Map();
   for (let f = 0; f < faces.length; f++) {
     const [a, b, c] = faces[f];
+    if (!touched.has(a) && !touched.has(b) && !touched.has(c)) continue;
     for (const [x, y] of [[a, b], [b, c], [c, a]]) {
       const key = edgeKey(x, y);
       if (!edgeFaces.has(key)) edgeFaces.set(key, []);
@@ -249,9 +248,7 @@ export function cutMeshAlongEdges(positions, faces, cutEdgeKeys) {
     }
   }
 
-  // Vertices touched by a cut, and each vertex's incident faces.
-  const touched = new Set();
-  for (const key of cut) { const [a, b] = keyEnds(key); touched.add(a); touched.add(b); }
+  // Each touched vertex's incident faces.
   const facesAt = new Map();
   for (const v of touched) facesAt.set(v, []);
   for (let f = 0; f < faces.length; f++) {
@@ -722,7 +719,20 @@ export function cutToDisk(positions, faces, opts = {}) {
 // residual distortion is reported as the tessellation's.
 export function cutAndFlattenNurbsSurface(srf, opts = {}) {
   const d = nurbsDiskMesh(srf, opts);
-  const result = flattenLSCM({ positions: d.cut.positions, faces: d.cut.faces }, opts);
+  const { positions, faces } = d.cut;
+  const result = flattenLSCM({ positions, faces }, opts);
+  // A layout with a reversed triangle is folded over itself there, so it is
+  // solved again by a method that cannot reverse one. `unfolded` counts the
+  // triangles that were; a layout with none is left exactly as it was.
+  const refit = result.distortion.flippedTriangles ? injectiveLayout(positions, faces) : null;
+  if (refit) {
+    let x0 = Infinity, y0 = Infinity;
+    for (const t of faces) for (const v of t) { x0 = Math.min(x0, refit.uv[v][0]); y0 = Math.min(y0, refit.uv[v][1]); }
+    result.unfolded = result.distortion.flippedTriangles;
+    result.uv = refit.uv.map(([u, v]) => [u - x0, v - y0]);
+    result.distortion = flatteningDistortion(positions, faces, result.uv);
+  }
+  result.crossings = layoutOutlineCrossings(faces, result.uv);
   return finishNurbsFlatten(result, d, opts);
 }
 
@@ -1048,12 +1058,15 @@ export function cutAndFlattenGores(srf, opts = {}) {
     // from developable (one slit in a hemisphere) it can raise the worst
     // strain, and then the LSCM layout is kept.
     const worstOf = (q) => { const m = principalStrains(pos, fac, q).summary; return m.max === null ? Infinity : Math.max(m.maxStretch, m.maxCompression); };
-    return { fs, local, lay, uv: worstOf(uv) < worstOf(lay.uv) ? uv : lay.uv };
+    let best = worstOf(uv) < worstOf(lay.uv) ? uv : lay.uv;
+    const folded = flatteningDistortion(pos, fac, best).flippedTriangles, refit = folded ? injectiveLayout(pos, fac) : null;
+    if (refit) best = refit.uv;
+    return { fs, local, lay, uv: best, unfolded: refit ? folded : 0 };
   });
   const packed = gorePackPieces(solved.map((s) => s.uv), opts.pieceGap);
   const uv = g.positions.map(() => [0, 0]);
   const faces = [], pieces = [];
-  let iterations = 0, residual = 0, unknowns = 0, equations = 0;
+  let iterations = 0, residual = 0, unknowns = 0, equations = 0, unfolded = 0;
   solved.forEach((s, i) => {
     for (const [v, j] of s.local) uv[v] = packed[i][j];
     pieces.push({ start: faces.length, count: s.fs.length });
@@ -1062,6 +1075,7 @@ export function cutAndFlattenGores(srf, opts = {}) {
     residual = Math.max(residual, s.lay.solver.residual);
     unknowns += s.lay.solver.unknowns;
     equations += s.lay.solver.equations;
+    unfolded += s.unfolded;
   });
   const result = {
     uv, positions: g.positions, faces,
@@ -1069,6 +1083,8 @@ export function cutAndFlattenGores(srf, opts = {}) {
     solver: { iterations, residual, converged: true, unknowns, equations },
     scaleApplied: null,
     distortion: flatteningDistortion(g.positions, faces, uv),
+    crossings: layoutOutlineCrossings(faces, uv),
+    ...(unfolded ? { unfolded } : {}),
     developable: false,
     note: `Cut into ${pieces.length} gore${pieces.length === 1 ? '' : 's'} along ${tree.paths.length} path${tree.paths.length === 1 ? '' : 's'} from one point, each flattened on its own. The surface is doubly curved (max interior angle defect ${defect.toExponential(3)} rad), so every gore carries some distortion; the numbers below are measured over all of them.`,
   };

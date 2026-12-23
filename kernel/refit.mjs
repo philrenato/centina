@@ -340,10 +340,8 @@ function prepare(pointsIn, minCount, opts) {
   for (let i = 0; i < 3; i++) centroid[i] /= pts.length;
   const extent = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
 
-  // Distinct-point count, so "5 points" that are really 2 points and
-  // three duplicates refuses instead of fitting noise. O(n^2),
-  // which is fine at the scale a recipe re-derivation ever runs at (a
-  // curve's control points or a few hundred samples).
+  // Enough distinct points, so "5 points" that are really 2 points and
+  // three duplicates refuses instead of fitting noise. Counting stops at enough.
   const coincidentTol = Number.isFinite(opts.coincidentTol)
     ? opts.coincidentTol
     : Math.max(extent * 1e-9, 1e-12);
@@ -353,7 +351,7 @@ function prepare(pointsIn, minCount, opts) {
     for (const q of distinct) {
       if (Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) <= coincidentTol) { dup = true; break; }
     }
-    if (!dup) distinct.push(p);
+    if (!dup && distinct.push(p) >= minCount) break;
   }
   if (distinct.length < minCount) {
     return {
@@ -363,7 +361,7 @@ function prepare(pointsIn, minCount, opts) {
       ),
     };
   }
-  return { pts, centroid, extent, distinctCount: distinct.length, coincidentTol };
+  return { pts, centroid, extent, coincidentTol };
 }
 
 function covariance3(pts, c) {

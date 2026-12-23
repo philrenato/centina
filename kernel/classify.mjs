@@ -17,9 +17,10 @@
 // that is subtly open answers confidently and wrongly. So several independent
 // directions are cast, every degenerate cast is discarded outright (never
 // fudged), and the surviving clean casts must agree. Disagreement means the
-// mesh is not the closed manifold this test assumes, and that refuses by name
-// rather than returning the more popular answer, because a wrong answer here
-// surfaces only as a wrong solid three phases later.
+// mesh is not the closed manifold this test assumes. A small gap is settled by
+// the winding number (windingNumberByRay), which a gap does not mislead; a
+// large one refuses by name rather than returning the more popular answer,
+// because a wrong answer here surfaces only as a wrong solid three phases later.
 //
 // Degeneracy is detected, not tolerated: a ray passing within `baryEps` of a
 // triangle's edge or vertex has hit a shared boundary between two triangles,
@@ -223,7 +224,7 @@ function castRay(triangles, origin, dir, scaleLen, accel) {
   // adds visited triangles, and the per-triangle test below is the same.
   const boxEps = 1e-7 * scaleLen;
   const { nodes, order } = accel;
-  let crossings = 0;
+  let crossings = 0, winding = 0;
   const stack = nodes.length ? [0] : [];
   while (stack.length) {
     const node = stack.pop();
@@ -292,9 +293,63 @@ function castRay(triangles, origin, dir, scaleLen, accel) {
         return { degenerate: true, why: 'the ray grazes a shared triangle edge or vertex, where parity counting is ill-defined' };
       }
       crossings++;
+      // +1 leaving through an outward triangle, -1 entering through one.
+      winding += det < 0 ? 1 : -1;
       }
   }
-  return { crossings };
+  return { crossings, winding };
+}
+
+const WINDING_PLAIN = 0.15;
+
+// The directed edges a triangle soup leaves unpaired, corners matched by exact
+// coordinates: nothing on a closed mesh, the rim of each hole on an open one,
+// and both sides of a seam whose two sides were sampled differently.
+const TRI_RIM = new WeakMap();
+function triRimFor(triangles) {
+  let rim = TRI_RIM.get(triangles);
+  if (rim) return rim;
+  const id = new Map(), open = new Map();
+  const at = (p) => { const k = `${p[0] + 0},${p[1] + 0},${p[2] + 0}`; let i = id.get(k); if (i === undefined) { i = id.size; id.set(k, i); } return i; };
+  for (const t of triangles) {
+    const v = [at(t[0]), at(t[1]), at(t[2])];
+    if (v[0] === v[1] || v[1] === v[2] || v[2] === v[0]) continue;
+    for (let k = 0; k < 3; k++) {
+      const a = v[k], b = v[(k + 1) % 3], back = `${b}_${a}`, n = open.get(back);
+      if (n) { if (n.count > 1) n.count--; else open.delete(back); continue; }
+      const key = `${a}_${b}`, m = open.get(key);
+      if (m) m.count++; else open.set(key, { a: t[k], b: t[(k + 1) % 3], count: 1 });
+    }
+  }
+  rim = [...open.values()];
+  TRI_RIM.set(triangles, rim);
+  return rim;
+}
+
+/**
+ * The generalized winding number of a triangle soup at a point, from one ray
+ * (Xie, Hafner and Wojtan 2026). Join every rim edge to a point infinitely far
+ * behind the ray: the mesh and that cone close up, the ray meets no part of the
+ * cone, so its signed crossings are the closed winding number, and the cone's
+ * solid angle is taken back off. The same number the sum over every triangle
+ * gives, for one ray and the rim. 1 inside an outward mesh and 0 outside;
+ * between the two near a hole. null when every direction grazes an edge.
+ */
+export function windingNumberByRay(triangles, point, opts = {}) {
+  if (!triangles || !triangles.length) return null;
+  const accel = triAccelFor(triangles);
+  for (const raw of opts.directions || spiralDirections(7)) {
+    const dir = normalize(raw), r = castRay(triangles, point, dir, accel.scaleLen, accel);
+    if (r.degenerate) continue;
+    let cone = 0;
+    for (const e of triRimFor(triangles)) {
+      // The cone's triangle runs the edge backward: b, a, and the far point.
+      const A = sub(e.b, point), B = sub(e.a, point), C = [-dir[0], -dir[1], -dir[2]], la = length(A), lb = length(B);
+      cone += e.count * 2 * Math.atan2(dot(A, cross(B, C)), la * lb + dot(A, B) + dot(B, C) * la + dot(C, A) * lb);
+    }
+    return r.winding - cone / (4 * Math.PI);
+  }
+  return null;
 }
 
 /**
@@ -304,7 +359,7 @@ function castRay(triangles, origin, dir, scaleLen, accel) {
  *   already-tessellated boundary of the solid being tested against.
  *
  * Returns { region: 'inside'|'outside'|'boundary', distance, raysUsed } on
- * success, or { region: null, reason } when no trustworthy answer exists.
+ * success (with { by: 'winding', winding } added where rays disagreed), or { region: null, reason } when no trustworthy answer exists.
  */
 export function classifyPointInSolid(triangles, point, opts = {}) {
   if (!triangles || !triangles.length) {
@@ -333,8 +388,8 @@ export function classifyPointInSolid(triangles, point, opts = {}) {
     votes.push(r.crossings % 2 === 1 ? 'inside' : 'outside');
   }
   // Every direction is cast — stopping as soon as two agreed
-  // would defeat the disagreement check below, which is the only thing that
-  // catches an open mesh. For a closed mesh unanimity holds by
+  // would defeat the disagreement check below, which is what catches an open
+  // mesh. For a closed mesh unanimity holds by
   // construction, so this costs time and never a false refusal.
   if (!votes.length) {
     return {
@@ -343,6 +398,16 @@ export function classifyPointInSolid(triangles, point, opts = {}) {
     };
   }
   if (!votes.every((x) => x === votes[0])) {
+    // Rays disagree on a mesh with a gap in it. The winding number still
+    // answers: a whole turn inside, none outside, whatever slipped through the
+    // gap. It is taken only where most rays say the same and the gap fills less
+    // than 15% of the view from here: a box with a face off (17% at its middle)
+    // is open, not damaged, and stays refused. `by` says how it was reached.
+    const w = windingNumberByRay(triangles, point, { directions: dirs });
+    const plain = w === null ? null : Math.abs(Math.abs(w) - 1) < WINDING_PLAIN ? 'inside' : Math.abs(w) < WINDING_PLAIN ? 'outside' : null;
+    if (plain && votes.filter((x) => x === plain).length * 2 > votes.length) {
+      return { region: plain, distance: near ? near.distance : Infinity, raysUsed: votes.length, by: 'winding', winding: w };
+    }
     return {
       region: null, raysUsed: votes.length,
       reason: `independent rays disagree (${votes.join(', ')}) — the boundary being tested against is not the closed manifold this test requires, so neither answer can be trusted`,

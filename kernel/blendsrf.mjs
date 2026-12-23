@@ -187,7 +187,7 @@ export function blendSurfaceBetweenEdges(A, B, opts = {}) {
 
   const sectionAt = (s) => {
     const fa = ea.frame(arcA(s)), fb = eb.frame(tB(s), true), chord = bsLen(bsSub(fb.point, fa.point));
-    if (!(chord > 1e-9)) return { ok: false, reason: 'the two edges touch — there is no gap to blend across' };
+    if (!(chord > 1e-9)) return { ok: false, at: fa.point, reason: 'the two edges touch — there is no gap to blend across' };
     const r = geometricBlend(fa, fb, { continuity, startMagnitude: bulgeA * chord, endMagnitude: bulgeB * chord });
     return r.ok ? { ok: true, crv: r.crv, chord } : r;
   };
@@ -196,7 +196,7 @@ export function blendSurfaceBetweenEdges(A, B, opts = {}) {
     let chordMin = Infinity, chordMax = 0;
     for (let i = 0; i < count; i++) {
       const s = i / (count - 1), r = sectionAt(s);
-      if (!r.ok) return { ok: false, reason: `station ${i + 1} of ${count}: ${r.reason}` };
+      if (!r.ok) return { ok: false, ...(r.at ? { at: r.at } : {}), reason: `station ${i + 1} of ${count}: ${r.reason}` };
       sections.push(r.crv); sGrid.push(s); chordMin = Math.min(chordMin, r.chord); chordMax = Math.max(chordMax, r.chord);
     }
     // Skin: the sections share degree and knots (one Bezier span), so their
@@ -299,7 +299,7 @@ function blendSrfSkin(frameA, frameB, stations, continuity, bulgeA, bulgeB) {
     const s = i / (stations - 1);
     const fa = frameA(s), fb = frameB(s);
     const chord = bsLen(bsSub(fb.point, fa.point));
-    if (!(chord > 1e-9)) return { ok: false, reason: 'the two edges touch — there is no gap to blend across' };
+    if (!(chord > 1e-9)) return { ok: false, at: fa.point, reason: 'the two edges touch — there is no gap to blend across' };
     chordMin = Math.min(chordMin, chord); chordMax = Math.max(chordMax, chord);
     const r = geometricBlend(fa, fb, { continuity, startMagnitude: bulgeA * chord, endMagnitude: bulgeB * chord });
     if (!r.ok) return { ok: false, reason: `station ${i + 1} of ${stations}: ${r.reason}` };

@@ -8,7 +8,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { surfacePoint, surfacePointAndPartials } from '../kernel/surface.mjs';
-import { matchEdge, tangentDeviationAcross, edgeRows, edgeOrientation, edgeGap } from '../kernel/matchedge.mjs';
+import { matchEdge, tangentDeviationAcross, curvatureDeviationAcross, edgeRows, edgeOrientation, edgeGap, continueAcross, reverseAlong } from '../kernel/matchedge.mjs';
+import { harmonizeDirections, surfaceElevateDegree, refineToCount } from '../kernel/surfaceknots.mjs';
+import { surfaceDerivs2 } from '../kernel/curvature.mjs';
 
 // Two bicubic patches sharing the plane x = 0. The base is deliberately creased
 // against the target: its second row kicks up in +z, so an unmatched seam has a
@@ -265,8 +267,7 @@ test('matching two rational surfaces keeps them on their own geometry', async ()
 // their own curvature, not read off the control net that was just solved.
 test('G2 closes the curvature jump that G1 leaves behind', async () => {
   const { applyG2, curvatureDeviationAcross } = await import('../kernel/matchedge.mjs');
-  const { surfaceDerivs2 } = await import('../kernel/curvature.mjs');
-  // Deeper patches: G2 solves the third row, so a 4-deep net is the minimum
+    // Deeper patches: G2 solves the third row, so a 4-deep net is the minimum
   // that can carry one and still have shape left over.
   const mk = (x0, x1, kick) => {
     const rows = [];
@@ -333,8 +334,7 @@ test('G2 is refused by name on a surface too shallow to carry it', async () => {
 // rather than a numerical epsilon.
 test('curvature deviation against a plane grows with the residual instead of pinning at 1', async () => {
   const { curvatureDeviationAcross } = await import('../kernel/matchedge.mjs');
-  const { surfaceDerivs2 } = await import('../kernel/curvature.mjs');
-  const patch = (dz, dx) => ({
+    const patch = (dz, dx) => ({
     degU: 3, degV: 3, knotsU: clampedKnots(4, 3), knotsV: clampedKnots(4, 3),
     ctrlNet: [0, 1, 2, 3].map((i) => [0, 1, 2, 3].map((j) => [i * 30 + dx, j * 30, i === 2 ? dz : 0, 1])),
   });
@@ -364,8 +364,7 @@ test('curvature deviation against a plane grows with the residual instead of pin
 test('a shallow surface can be deepened exactly, and then reaches G2', async () => {
   const { applyG2 } = await import('../kernel/matchedge.mjs');
   const { surfaceElevateDegree, refineToCount, countIn, degreeIn } = await import('../kernel/surfaceknots.mjs');
-  const { surfaceDerivs2 } = await import('../kernel/curvature.mjs');
-  const base = makeBase(), target = makeTarget();
+    const base = makeBase(), target = makeTarget();
 
   // Two points deep across u, degree 1 there: a ruled strip, which applyG2
   // refuses as it stands.
@@ -410,4 +409,34 @@ test('the curvature measure returns null rather than NaN when it cannot evaluate
   const out = curvatureDeviationAcross(base, 'u1', target, 'u0', nanDerivs);
   assert.equal(out, null, `an unevaluable seam must report null, got ${out}`);
   assert.ok(!Number.isNaN(out), 'and must never be NaN');
+});
+
+// RIMS. A circle's weights vary along it, so a second row placed control point by
+// control point is tangent at the points and off by degrees between them.
+const W = Math.SQRT1_2, CIRCLE = [[1, 0, 1], [1, 1, W], [0, 1, 1], [-1, 1, W], [-1, 0, 1], [-1, -1, W], [0, -1, 1], [1, -1, W], [1, 0, 1]];
+const coneTube = (r0, r1, z0, z1) => ({ degU: 1, degV: 2, knotsU: [0, 0, 1, 1], knotsV: [0, 0, 0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1, 1, 1],
+  ctrlNet: [[r0, z0], [r1, z1]].map(([r, z]) => CIRCLE.map((c) => [c[0] * r, c[1] * r, z, c[2]])) });
+const deep = (srf, degree, rows) => refineToCount(surfaceElevateDegree(srf, 'u', degree), 'u', rows);
+
+test('a rim continued into another is tangent and curvature continuous between the control points', () => {
+  for (const [r0, r1] of [[10, 10], [20, 10], [4, 10]]) {
+    const h = harmonizeDirections(deep(coneTube(15, 15, 20, 0), 3, 5), 'v', deep(coneTube(r0, r1, -20, 0), 2, 3), 'v', { force: true });
+    for (const order of [1, 2]) {
+      const r = continueAcross(h.a, 'u1', h.b, 'u1', { order, ease: true });
+      assert.equal(r.ok, true, r.reason);
+      const out = { ...h.a, ctrlNet: r.net };
+      assert.ok(tangentDeviationAcross(out, 'u1', h.b, 'u1') < 1e-4);
+      if (order === 2) assert.ok(curvatureDeviationAcross(out, 'u1', h.b, 'u1', surfaceDerivs2) < 1e-9);
+      assert.deepEqual(r.net[0], h.a.ctrlNet[0], 'the far rim keeps its place');
+      for (const row of r.net) for (const p of row) assert.ok(p[3] > 0);
+    }
+  }
+});
+
+test('reverseAlong describes the same surface the other way round', () => {
+  const s = { ...makeTarget(), knotsV: [0, 0, 0, 0, 2, 2, 2, 2] }, q = { ...s, degV: 2, knotsV: [0, 0, 0, 0.3, 1, 1, 1] };
+  for (const srf of [s, q]) {
+    const b = srf.knotsV[srf.knotsV.length - 1], f = reverseAlong(srf, 'v');
+    for (const v of [0, 0.2, 0.71, 1]) surfacePoint(srf, 0.4, v * b).forEach((c, k) => assert.ok(Math.abs(c - surfacePoint(f, 0.4, (1 - v) * b)[k]) < 1e-9));
+  }
 });

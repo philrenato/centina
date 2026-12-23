@@ -28,7 +28,7 @@
 // refuses. Fragments come back in the same polyline form they went in, so
 // this composes directly with makeTrimmedSurface.
 
-import { signedArea2D, pointInUVPolygon, polylineSelfIntersects } from './trim.mjs';
+import { signedArea2D, pointInUVPolygon, polylineSelfIntersects, uvLoopClassifier } from './trim.mjs';
 import { buildPlanarArrangement } from './arrangement.mjs';
 
 export const SRC_TRIM = 'trim';
@@ -111,14 +111,29 @@ function deepestInteriorPoint(ring, holeRings) {
     minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
     minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
   }
-  const contains = (x, y) => {
-    if (pointInUVPolygon(ring, x, y) !== 'inside') return false;
-    for (const h of holeRings) if (pointInUVPolygon(h, x, y) !== 'outside') return false;
-    return true;
-  };
-  const clearance = (x, y) => {
-    let best = Infinity;
-    for (const [a, b] of edges) best = Math.min(best, distPointToSegment2D(x, y, a, b));
+  const inRing = uvLoopClassifier(ring), inHoles = holeRings.map((h) => uvLoopClassifier(h));
+  const contains = (x, y) => inRing(x, y) === 'inside' && inHoles.every((f) => f(x, y) === 'outside');
+  // Boxes round runs of 16 edges, to pass over a run that cannot hold the nearest.
+  const runs = [];
+  for (let i = 0; i < edges.length; i += 16) {
+    const box = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity, from: i, to: Math.min(edges.length, i + 16) };
+    for (let k = box.from; k < box.to; k++) for (const p of edges[k]) { box.x0 = Math.min(box.x0, p[0]); box.x1 = Math.max(box.x1, p[0]); box.y0 = Math.min(box.y0, p[1]); box.y1 = Math.max(box.y1, p[1]); }
+    runs.push(box);
+  }
+  // Only whether a point beats the best so far matters, so it is dropped at the
+  // first edge nearer than that, looking first at the edge that dropped the last.
+  let dropper = 0;
+  const clearance = (x, y, beat) => {
+    let best = distPointToSegment2D(x, y, edges[dropper][0], edges[dropper][1]);
+    if (best <= beat) return best;
+    for (const r of runs) {
+      const dx = Math.max(0, r.x0 - x, x - r.x1), dy = Math.max(0, r.y0 - y, y - r.y1);
+      if (dx * dx + dy * dy > best * best * (1 + 1e-9)) continue;
+      for (let i = r.from; i < r.to; i++) {
+        const d = distPointToSegment2D(x, y, edges[i][0], edges[i][1]);
+        if (d < best) { best = d; if (best <= beat) { dropper = i; return best; } }
+      }
+    }
     return best;
   };
 
@@ -128,9 +143,8 @@ function deepestInteriorPoint(ring, holeRings) {
       for (let j = 0; j <= n; j++) {
         const x = x0 + ((x1 - x0) * i) / n;
         const y = y0 + ((y1 - y0) * j) / n;
-        if (!contains(x, y)) continue;
-        const d = clearance(x, y);
-        if (d > bd) { bd = d; bx = x; by = y; }
+        const d = clearance(x, y, bd);
+        if (d > bd && contains(x, y)) { bd = d; bx = x; by = y; }
       }
     }
   };

@@ -363,11 +363,16 @@ export function blendSurfaceFromSections(arcs, degV = 3) {
     for (let i = 0; i <= dV; i++) A[k][span - dV + i] = N[i];
   }
   const ctrlNet = [];
+  // One system for every point of the section: they share the matrix.
+  const rhs = [];
   for (let i = 0; i < secPts; i++) {
     const w = arcs.map((a2) => a2.ctrlPts[i][3]);
-    const rhs = [0, 1, 2].map((c) => arcs.map((a2, j) => a2.ctrlPts[i][c] * w[j]));
-    rhs.push(w.slice());
-    const sol = solveLinearSystem(A.map((r) => r.slice()), rhs);
+    for (const c of [0, 1, 2]) rhs.push(arcs.map((a2, j) => a2.ctrlPts[i][c] * w[j]));
+    rhs.push(w);
+  }
+  const solved = solveLinearSystem(A, rhs);
+  for (let i = 0; i < secPts; i++) {
+    const sol = solved.slice(4 * i, 4 * i + 4);
     const row = [];
     for (let j = 0; j < n; j++) {
       const wj = sol[3][j];
@@ -414,17 +419,40 @@ export function blendSurfaceFromSections(arcs, degV = 3) {
  * nearest point on a finite polyline clamps at its ends and would report an end
  * effect as a surface defect.
  */
-function distToPolyline(p, poly) {
-  let best = Infinity;
-  for (let i = 0; i + 1 < poly.length; i++) {
-    const a = poly[i], b = poly[i + 1];
-    const ab = sub(b, a);
-    const L2 = dot(ab, ab);
-    let t = L2 > EPS ? dot(sub(p, a), ab) / L2 : 0;
-    t = t < 0 ? 0 : t > 1 ? 1 : t;
-    const d = len(sub(p, add(a, mul(ab, t))));
-    if (d < best) best = d;
+/* Distance from a point to a polyline, with the polyline's boxes of 32 segments kept in
+   `boxes`: a box farther off than the nearest segment so far is passed over, and the answer
+   is the one every segment gives. */
+function polylineBoxes(poly) {
+  const boxes = [];
+  for (let from = 0; from + 1 < poly.length; from += 32) {
+    const to = Math.min(poly.length - 1, from + 32), b = { from, to, lo: [Infinity, Infinity, Infinity], hi: [-Infinity, -Infinity, -Infinity] };
+    for (let i = from; i <= to; i++) for (let c = 0; c < 3; c++) { if (poly[i][c] < b.lo[c]) b.lo[c] = poly[i][c]; if (poly[i][c] > b.hi[c]) b.hi[c] = poly[i][c]; }
+    boxes.push(b);
   }
+  return boxes;
+}
+function distToPolyline(p, poly, boxes) {
+  const [px, py, pz] = p;
+  const off = boxes.map(({ lo, hi }) => {
+    const x = Math.max(lo[0] - px, px - hi[0], 0), y = Math.max(lo[1] - py, py - hi[1], 0), z = Math.max(lo[2] - pz, pz - hi[2], 0);
+    return x * x + y * y + z * z;
+  });
+  let best = Infinity;
+  const read = ({ from, to }) => {
+    for (let i = from; i < to; i++) {
+      const a = poly[i], b = poly[i + 1];
+      const x = b[0] - a[0], y = b[1] - a[1], z = b[2] - a[2];
+      const L2 = x * x + y * y + z * z;
+      let t = L2 > EPS ? ((px - a[0]) * x + (py - a[1]) * y + (pz - a[2]) * z) / L2 : 0;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const d = Math.hypot(px - (a[0] + x * t), py - (a[1] + y * t), pz - (a[2] + z * t));
+      if (d < best) best = d;
+    }
+  };
+  let near = 0;
+  for (let k = 1; k < off.length; k++) if (off[k] < off[near]) near = k;
+  if (boxes.length) read(boxes[near]);
+  for (let k = 0; k < off.length; k++) if (k !== near && off[k] <= best * best * (1 + 1e-9)) read(boxes[k]);
   return best;
 }
 export function blendRadiusDeviation(srf, spine, radius, evalSrf, uSteps = 9, vSteps = 17, vFrom = 0.05, vTo = 0.95) {
@@ -448,13 +476,14 @@ export function blendRadiusDeviation(srf, spine, radius, evalSrf, uSteps = 9, vS
     const d = len(sub(b0, mid));
     if (d > sag) sag = d;
   }
+  const boxes = polylineBoxes(spine);
   let worst = 0, worstAt = null;
   for (let j = 0; j < vSteps; j++) {
     const v = vFrom + (vTo - vFrom) * (vSteps > 1 ? j / (vSteps - 1) : 0);
     for (let i = 0; i < uSteps; i++) {
       const u = i / (uSteps - 1);
       const p = evalSrf(srf, u, v);
-      const d = Math.abs(distToPolyline(p, spine) - radius);
+      const d = Math.abs(distToPolyline(p, spine, boxes) - radius);
       if (d > worst) { worst = d; worstAt = { u, v }; }
     }
   }
@@ -563,6 +592,15 @@ export function envelopeSectionArc(section) {
  *     measured against whichever radius came last.
  */
 export function blendSurfaceToTolerance(sectionAt, tolerance, opts = {}) {
+  const steps = toleranceSteps(sectionAt, tolerance, opts);
+  let r = steps.next();
+  while (!r.done) r = steps.next();
+  return r.value;
+}
+/* The same build a section at a time: an iterator whose last value is the result. The
+   caller that drives it may stop between any two sections. */
+export function blendSurfaceToToleranceSteps(sectionAt, tolerance, opts = {}) { return toleranceSteps(sectionAt, tolerance, opts); }
+function* toleranceSteps(sectionAt, tolerance, opts) {
   const startSections = opts.startSections || 17;
   const maxSections = opts.maxSections || 401;
   const maxRounds = opts.maxRounds || 4;
@@ -600,10 +638,11 @@ export function blendSurfaceToTolerance(sectionAt, tolerance, opts = {}) {
      exactly rather than nearly. `closed` is the caller's to declare: only the
      caller knows whether the edge it is walking comes back to where it began. */
   const closedRun = !!opts.closed;
-  const attempt = (n) => {
+  const attempt = function* (n) {
     const arcs = [], centres = [];
     let radius = null;
     for (let i = 0; i < n; i++) {
+      yield;
       const spec = sectionAt(closedRun ? i / n : i / (n - 1));
       if (!spec) return null;
       const made = arcFor(spec);
@@ -645,10 +684,12 @@ export function blendSurfaceToTolerance(sectionAt, tolerance, opts = {}) {
     const fine = [];
     const FINE = 12;
     for (let i = 0; i < (n - 1) * FINE + 1; i++) {
+      yield;
       const spec = sectionAt(i / ((n - 1) * FINE));
       if (!spec) break;
       fine.push(spec.centre);
     }
+    yield;
     const spineForMeasure = fine.length >= n ? fine : centres;
     const dev = blendRadiusDeviation(built.srf, spineForMeasure, radius, evalSrf, 9, Math.min(81, 2 * n + 1));
     return fold({ built, dev: dev.worst, n, instrumentBound: dev.instrumentBound, spineSagitta: dev.spineSagitta });
@@ -661,7 +702,7 @@ export function blendSurfaceToTolerance(sectionAt, tolerance, opts = {}) {
      is a construction that does not converge, and the two want opposite fixes. */
   const trace = [];
   for (let round = 0; round < maxRounds; round++) {
-    const a = attempt(n);
+    const a = yield* attempt(n);
     if (!a) return { ok: false, reason: 'the caller could not supply a section' };
     if (a.failed) return { ok: false, reason: a.failed, trace };
     trace.push({ n, dev: a.dev });
@@ -862,7 +903,8 @@ export function spliceLoopWithChain(loop, chainIn, dropNear, opts = {}) {
   const head = nearest(chain[0]);
   const tail = nearest(chain[chain.length - 1]);
   if (head.d > meetTol || tail.d > meetTol) {
-    return { ok: false, reason: `a chain end does not reach the loop — ${Math.max(head.d, tail.d).toExponential(3)} away, past the ${meetTol} join tolerance`, headGap: head.d, tailGap: tail.d };
+    return { ok: false, reason: `a chain end does not reach the loop — ${Math.max(head.d, tail.d).toExponential(3)} away, past the ${meetTol} join tolerance`, headGap: head.d, tailGap: tail.d,
+      ends: [head, tail].map((h, i) => (h.d > meetTol ? chain[i ? chain.length - 1 : 0] : null)).filter(Boolean) };
   }
   // A position along the loop as one number, so the two arcs are easy to name.
   const pos = (h) => h.seg + h.t;

@@ -323,6 +323,18 @@ function harmonizeCutLine(loops, ai, value, srf) {
   return out.map((loop, i) => (repeatsAPoint(loop, oEps) ? loops[i] : loop));
 }
 
+// A loop as loops that pass each corner once, parted wherever it touches itself.
+function partAtTouch(loop) {
+  const out = [], stack = [loop];
+  while (stack.length) {
+    const l = stack.pop(), seen = new Map();
+    let cut = null;
+    for (let i = 0; i < l.length && !cut; i++) { const k = `${l[i][0]},${l[i][1]}`; if (seen.has(k)) cut = [seen.get(k), i]; else seen.set(k, i); }
+    if (cut) stack.push(l.slice(cut[0], cut[1]), [...l.slice(0, cut[0]), ...l.slice(cut[1])]); else if (l.length > 2) out.push(l);
+  }
+  return out;
+}
+
 // A harmonized loop that visits one (u,v) twice reads as not-a-disk later and
 // takes its whole fragment down with it, so it is dropped in favor of the loop
 // it came from. Per loop, not per line: one loop that cannot take the extra
@@ -360,7 +372,7 @@ function harmonizeCutLines(uvLoops, cuts, srf) {
  * outer loop is, no (u,v) visited twice — and a split that fails refuses
  * rather than hand the sew a wrong tiling.
  */
-function splitHoledRegion(outer, holes) {
+export function splitHoledRegion(outer, holes) {
   const outerArea = signedAreaUV(outer);
   if (!(Math.abs(outerArea) > 0)) return { ok: false, reason: 'a holed fragment whose outer loop encloses no area' };
   const sign = Math.sign(outerArea);
@@ -368,7 +380,17 @@ function splitHoledRegion(outer, holes) {
   // way bounds the same region, so it is reversed rather than refused.
   const oriented = holes.map((h) => (Math.sign(signedAreaUV(h)) === sign ? h.slice().reverse() : h));
   const plural = `a fragment with ${holes.length} hole${holes.length === 1 ? '' : 's'}`;
-  const faces = [{ loop: outer, holes: oriented }];
+  const faces = [];
+  // A loop that touches itself at a corner is parted there: two lobes of an outline
+  // are two faces, and a bite taken out from the corner is a hole that touches it;
+  // two lobes of a hole are two holes, and what one closes round is a face.
+  const whole = [outer, ...oriented].flatMap(partAtTouch).filter((l) => Math.abs(signedAreaUV(l)) > 1e-15 * Math.abs(outerArea));
+  for (const l of whole) if (Math.sign(signedAreaUV(l)) === sign) faces.push({ loop: l, holes: [] });
+  for (const h of whole.filter((l) => Math.sign(signedAreaUV(l)) !== sign)) {
+    const home = faces.length === 1 ? faces[0] : faces.find((f) => h.some((p) => pointInUVPolygon(f.loop, p[0], p[1]) === 'inside'));
+    if (!home) return { ok: false, reason: `${plural} holds one that lies inside none of its lobes` };
+    home.holes.push(h);
+  }
   const done = [];
   while (faces.length) {
     const face = faces.pop();
@@ -390,8 +412,8 @@ function splitHoledRegion(outer, holes) {
     const pieces = split.map((loop) => ({ loop, holes: [] }));
     for (let m = 0; m < face.holes.length; m++) {
       if (m === cut) continue;
-      const [u, v] = face.holes[m][0];
-      const home = pieces.find((p) => pointInUVPolygon(p.loop, u, v) === 'inside');
+      // Its corner may be the one it shares with the hole just cut: any point will do.
+      const home = pieces.find((p) => face.holes[m].some(([u, v]) => pointInUVPolygon(p.loop, u, v) === 'inside'));
       if (!home) return { ok: false, reason: `${plural} was bridged so that one hole lies inside neither piece` };
       home.holes.push(face.holes[m]);
     }
@@ -582,7 +604,7 @@ function edgeSamplesBetween(samples, a, b) {
   return a <= b ? out : out.reverse();
 }
 
-function refineUVLoop(srf, uv, tol) {
+export function refineUVLoop(srf, uv, tol) {
   if (!(tol > 0) || uv.length < 3) return uv;
   const uDom = [srf.knotsU[0], srf.knotsU[srf.knotsU.length - 1]];
   const vDom = [srf.knotsV[0], srf.knotsV[srf.knotsV.length - 1]];
@@ -1433,18 +1455,26 @@ export function sewFragments(pieces, opts = {}) {
   //
   // `sewBoundaries3D` returns `loopOwner`, naming the piece each loop came
   // from, and a piece carries its srf. Loops enter buildBrepSolid in that
-  // order and come back as faces in the same order, so the attribution is
+  // order and come back as `faces` in the same order, so the attribution is
   // positional — asserted by count rather than assumed, and skipped (leaving
   // the null) if the counts disagree, because a face wearing the wrong
   // surface is worse than a face wearing none.
-  const faces = res.solid.shells.flatMap((sh) => sh.faces || []);
+  //
+  // The builder's own `faces` list keeps the loops' order. The solid's shells do
+  // not: they group faces by component, so with two shells whose loops alternate
+  // the two orders differ. `loopOwner` is returned in the solid's order, which is
+  // the order a reader walking shells and faces (the record writer) meets them.
+  const faces = res.faces ?? [];
   let surfacesAttached = 0;
+  const ownerOf = new Map();
   if (built.loopOwner && faces.length === built.loopOwner.length) {
     faces.forEach((f, i) => {
       const piece = pieces[built.loopOwner[i]];
+      ownerOf.set(f, built.loopOwner[i]);
       if (piece && piece.srf) { f.surface = piece.srf; surfacesAttached++; }
     });
   }
+  const loopOwner = ownerOf.size ? res.solid.shells.flatMap((sh) => sh.faces).map((f) => ownerOf.get(f)) : null;
   return {
     ok: true,
     solid: res.solid,
@@ -1453,7 +1483,7 @@ export function sewFragments(pieces, opts = {}) {
     worstSharedGap,
     tolerance,
     surfacesAttached,
-    loopOwner: built.loopOwner ?? null,
+    loopOwner,
   };
 }
 

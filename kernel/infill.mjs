@@ -19,6 +19,9 @@
 //   applyInfillOverrides(graph, ov)   hand edits by stable identity
 //   enforceArmAngle(graph, deg)       no two struts at a node closer than deg
 //   infillPipeRadius(graph, opts)     the widest tube the network carries
+//   infillCellWarp(bbox, opts)        cells that grow along an axis: the map and its inverse
+//   infillThickness(graph, body, o)   Flare and Grading, as numbers per node
+//   infillStrutFactors(thickness, ends, radius)  each strut's radius at its ends and between
 //   buildInfill(mesh, opts)           all of the above in order
 //   infillEstimate(volume, opts)      the strut count, before running
 //   infillGraphArrays(graph)          typed arrays for another app
@@ -50,6 +53,7 @@
 //   cubic    pcu: one node per cell. Valence 6.
 //   gyroid   srs: Wyckoff 8a of I4(1)32 (No. 214), x = 1/8. Valence 3.
 //            The skeleton of Schoen's gyroid. RCSR (O'Keeffe et al.), srs.
+//   bcc      bcu: the body-centered cubic points. Valence 8.
 //   octet    fcu: FCC nearest neighbors. Valence 12.
 //   voronoi  3D Voronoi edges of BCC seeds plus jitter. Valence 4.
 // Every regular net's edges are its nearest-neighbor pairs, derived below
@@ -116,6 +120,7 @@ const CELL_DEFS = {
   },
   diamond: { label: 'Diamond', period: 4, basis: modBasis([...FCC4, ...FCC4.map((q) => vadd(q, [1, 1, 1]))], 4) },
   cubic: { label: 'Cubic', period: 1, basis: [[0, 0, 0]] },
+  bcc: { label: 'BCC', period: 2, basis: [[0, 0, 0], [1, 1, 1]] },
   gyroid: {
     label: 'Gyroid', period: 8,
     // I4(1)32 8a, x = 1/8, in eighths: (x,x,x) (-x+1/2,-x,x+1/2)
@@ -190,7 +195,7 @@ for (const def of Object.values(CELL_DEFS)) {
   });
 }
 
-export const INFILL_CELL_TYPES = ['kelvin', 'voronoi', 'diamond', 'cubic', 'gyroid', 'octet'];
+export const INFILL_CELL_TYPES = ['kelvin', 'voronoi', 'diamond', 'cubic', 'bcc', 'gyroid', 'octet'];
 
 // Facts per cell type, read-only: nodes and struts per conventional cell,
 // valence, strut length as a fraction of Size.
@@ -220,6 +225,11 @@ export const INFILL_DEFAULTS = Object.freeze({
   relax: 0,              // 0..1, straight struts -> arcs through each node
   detail: 5,             // control points per strut, 4..7
   minArmAngle: 25,       // degrees; two struts leaving a node closer than this lose one
+  flare: 0,              // percent a strut's radius grows from its middle to each joint
+  grade: 'none',         // 'none' | 'x' | 'y' | 'z' | 'skin': where Grading changes the lattice
+  gradeAmount: 0,        // percent, signed: + thickens toward the high end or the skin, - thins
+  gradeCell: 0,          // percent, signed, on x/y/z: + grows the cells toward the high end, - shrinks
+  gradeReach: 0,         // model units the change runs over; 0 = the whole body
 });
 
 function rotationMatrix(deg) {
@@ -263,6 +273,81 @@ function cellRange(frame, bbox, pad) {
   return { lo: lo.map((v) => Math.floor(v) - pad), hi: hi.map((v) => Math.floor(v) + pad) };
 }
 
+// Grading
+//
+// A weight from 0 to 1 runs across the body: toward the high end of x, y or z
+// over the last `gradeReach` of it, or toward the skin over that depth.
+// Thickness scales a strut's radius by 1 + gradeAmount% of the weight, read
+// at each end and carried evenly between. Cells scales the lattice itself.
+
+const smoothUnit = (t) => { const u = t < 0 ? 0 : t > 1 ? 1 : t; return u * u * (3 - 2 * u); };
+const gradeAxis = (opts) => ['x', 'y', 'z'].indexOf(opts.grade);
+// The thinnest a graded strut gets, as a share of the radius asked.
+export const INFILL_GRADE_FLOOR = 0.1;
+export const infillGradeSize = (size, w, amount, floor = INFILL_GRADE_FLOOR * size) => Math.max(floor, size * (1 + amount / 100 * w));
+function axisRamp(bbox, a, reach) {
+  const hi = bbox.max[a], span = hi - bbox.min[a] || 1, r = reach > 0 ? Math.min(reach, span) : span;
+  return { weight: (v) => smoothUnit((v - (hi - r)) / r), from: hi - r, to: hi };
+}
+
+// The cell-size map. The lattice is made even and carried by it: along the
+// axis a cell grows by g = 1 + Cells x weight, and across it by g^spread
+// about the lattice's anchor, so it fans out and stays a cell (growing along
+// the axis alone leaves 69% of the material at cells of twice the size,
+// growing every way 23%). The fan leans struts in proportion to the body's
+// half width over the ramp; spread falls from 1 to hold that lean under
+// INFILL_CELL_LEAN, so a wide flat body graded through its thickness mostly
+// stretches. `to` carries a point of the even lattice into the body, `from`
+// is its inverse, `scale(p)` the smaller of the two growths at a body point,
+// `least` the smallest cell made, as a share of Size, and `evenBox` the box
+// the even lattice must cover. Null when no cell changes size.
+export const INFILL_CELL_LEAN = 0.75;
+export const INFILL_CELL_GRADE_MIN = -75;
+export const INFILL_CELL_GRADE_MAX = 200;
+export function infillCellWarp(bbox, opts = {}) {
+  const a = gradeAxis(opts), c = Math.max(INFILL_CELL_GRADE_MIN, Math.min(INFILL_CELL_GRADE_MAX, Number(opts.gradeCell) || 0)) / 100;
+  if (a < 0 || !c) return null;
+  const ramp = axisRamp(bbox, a, opts.gradeReach);
+  const o = vadd(vscale(vadd(bbox.min, bbox.max), 0.5), opts.origin ?? INFILL_DEFAULTS.origin);
+  const cross = [0, 1, 2].filter((k) => k !== a);
+  const half = Math.max(...cross.map((k) => (bbox.max[k] - bbox.min[k]) / 2)), N = 2048, d = (ramp.to - ramp.from) / N;
+  const grow = new Float64Array(N + 1), even = new Float64Array(N + 1);
+  for (let i = 0; i <= N; i++) grow[i] = 1 + c * smoothUnit(i / N);
+  for (let i = 1; i <= N; i++) even[i] = even[i - 1] + d * 2 / (grow[i] + grow[i - 1]);
+  let lean = 0;
+  for (let i = 1; i <= N; i++) lean = Math.max(lean, half * Math.abs(Math.log(grow[i] / grow[i - 1])) / d);
+  const spread = lean > INFILL_CELL_LEAN ? INFILL_CELL_LEAN / lean : 1;
+  // The axis's even coordinate at v, and back; past the ramp the growth holds.
+  const evenAt = (v) => {
+    const t = (v - ramp.from) / d;
+    if (t <= 0) return t * d;
+    if (t >= N) return even[N] + (t - N) * d / grow[N];
+    const i = Math.floor(t);
+    return even[i] + (even[i + 1] - even[i]) * (t - i);
+  };
+  const formAt = (e) => {
+    if (e <= 0) return ramp.from + e;
+    if (e >= even[N]) return ramp.to + (e - even[N]) * grow[N];
+    let i = 0, j = N;
+    while (j - i > 1) { const m = (i + j) >> 1; if (even[m] <= e) i = m; else j = m; }
+    return ramp.from + d * (i + (e - even[i]) / (even[i + 1] - even[i]));
+  };
+  const e0 = evenAt(o[a]);
+  const along = (v) => 1 + c * ramp.weight(v), across = (v) => along(v) ** spread;
+  return {
+    axis: a, spread, least: Math.min(1, 1 + c),
+    to: (p) => { const v = formAt(p[a] - o[a] + e0), s = across(v), q = [0, 0, 0]; for (const k of cross) q[k] = o[k] + (p[k] - o[k]) * s; q[a] = v; return q; },
+    from: (p) => { const s = across(p[a]), q = [0, 0, 0]; for (const k of cross) q[k] = o[k] + (p[k] - o[k]) / s; q[a] = o[a] + evenAt(p[a]) - e0; return q; },
+    scale: (p) => Math.min(along(p[a]), across(p[a])),
+    evenBox: () => {
+      const s = Math.min(across(bbox.min[a]), across(bbox.max[a])), min = [0, 0, 0], max = [0, 0, 0];
+      min[a] = evenAt(bbox.min[a]) - e0 + o[a]; max[a] = evenAt(bbox.max[a]) - e0 + o[a];
+      for (const k of cross) { min[k] = o[k] + Math.min(0, bbox.min[k] - o[k]) / s; max[k] = o[k] + Math.max(0, bbox.max[k] - o[k]) / s; }
+      return { min, max };
+    },
+  };
+}
+
 // Lattice graph (unclipped)
 
 // The graph over every cell whose box meets `bbox` (one cell of margin), in
@@ -273,11 +358,15 @@ export function latticeGraph(bbox, opts = {}) {
   if (!CELL_DEFS[cell]) return { ok: false, reason: `unknown cell type "${cell}" (one of ${INFILL_CELL_TYPES.join(', ')})` };
   const frame = infillFrame(bbox, opts);
   if (!(frame.size > 0) || !Number.isFinite(frame.size)) return { ok: false, reason: 'the cell size is not a positive number' };
-  const range = cellRange(frame, bbox, 1);
+  // Graded cells: the even lattice over the box the body has before the map
+  // is applied, then every node carried by the map.
+  const warp = infillCellWarp(bbox, opts);
+  const range = cellRange(frame, warp ? warp.evenBox() : bbox, 1);
   const cells = (range.hi[0] - range.lo[0] + 1) * (range.hi[1] - range.lo[1] + 1) * (range.hi[2] - range.lo[2] + 1);
   const limit = opts.maxCells ?? 200000;
   if (cells > limit) return { ok: false, reason: `${cells} cells at this Size; raise Size (the limit is ${limit})`, cells };
   const graph = cell === 'voronoi' ? voronoiGraph(frame, range, opts) : regularGraph(CELL_DEFS[cell], frame, range);
+  if (warp) for (const n of graph.nodes) n.p = warp.to(n.p);
   return { ok: true, graph, frame: { size: frame.size, orientation: frame.orientation, anchor: frame.anchor }, cell, cells };
 }
 
@@ -792,7 +881,7 @@ export function clipGraphToBody(graph, body, opts = {}) {
     });
   }
   const mergeFraction = opts.mergeFraction ?? INFILL_DEFAULTS.mergeFraction;
-  const m = mergeShortStruts(out, mergeFraction * strutLength, { body, grid });
+  const m = mergeShortStruts(out, mergeFraction * strutLength, { body, grid }, opts.cellScale);
   out = m.graph; report.merged = m.merged; report.mergeDeclined = m.declined; report.stubsDropped = m.stubs;
   if (opts.prune ?? INFILL_DEFAULTS.prune) { const p = pruneDangling(out); out = p.graph; report.pruned = p.removed; }
   report.windingMs = Math.round(tWinding);
@@ -914,8 +1003,10 @@ function meanStrutLength(graph) {
 // With `guard` ({ body, grid }) a merge that would carry any strut out of
 // the body is declined and the short strut stays: a sliver is a cosmetic
 // fault, a strut through the air is a wrong answer. Self-loops and doubled
-// struts left behind are removed, the lower id kept.
-export function mergeShortStruts(graph, minLen, guard = null) {
+// struts left behind are removed, the lower id kept. `scaleAt(p)`, for cells
+// that change size, scales minLen at a strut's middle.
+export function mergeShortStruts(graph, minLen, guard = null, scaleAt = null) {
+  const least = scaleAt ? (a, b) => minLen * scaleAt(vlerp(a, b, 0.5)) : () => minLen;
   const n = graph.nodes.length;
   const parent = Array.from({ length: n }, (_, i) => i);
   const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
@@ -923,14 +1014,14 @@ export function mergeShortStruts(graph, minLen, guard = null) {
   const members = graph.nodes.map((_, i) => [i]);
   const inc = graph.nodes.map(() => []);
   graph.struts.forEach((s, i) => { inc[s.a].push(i); inc[s.b].push(i); });
-  const order = graph.struts.map((s, i) => ({ i, L: vdist(graph.nodes[s.a].p, graph.nodes[s.b].p) })).filter((e) => e.L < minLen).sort((x, y) => x.L - y.L);
+  const order = graph.struts.map((s, i) => ({ i, L: vdist(graph.nodes[s.a].p, graph.nodes[s.b].p) })).filter((e) => e.L < least(graph.nodes[graph.struts[e.i].a].p, graph.nodes[graph.struts[e.i].b].p)).sort((x, y) => x.L - y.L);
   let merged = 0, declined = 0, stubs = 0;
   const dropStrut = new Set();
   for (const { i } of order) {
     const s = graph.struts[i];
     const ra = find(s.a), rb = find(s.b);
     if (ra === rb) continue;
-    if (vdist(pos[ra], pos[rb]) >= minLen) continue;
+    if (vdist(pos[ra], pos[rb]) >= least(pos[ra], pos[rb])) continue;
     let keep = ra, gone = rb, at;
     if (kind[ra] !== kind[rb]) { keep = kind[ra] === 'skin' ? ra : rb; gone = keep === ra ? rb : ra; at = pos[keep]; }
     else {
@@ -1072,7 +1163,10 @@ export function enforceArmAngle(graph, minAngleDeg = INFILL_DEFAULTS.minArmAngle
 // the pull-backs at its two ends. The ceiling is that inequality solved for
 // one shared radius: the least length / (factor A + factor B) over the
 // struts. `radius` is the default a new pipe starts at: `fraction` of the
-// strut length, held under the ceiling with 4% to spare.
+// strut length, held under the ceiling with 4% to spare. `nodeScale` (one per
+// node) is the node's own flared and graded radius over the shared one: its
+// pull-back grows by it, so the ceiling is the shared radius at which every
+// strut still fits between its two joints.
 export const INFILL_PIPE_HULL_MARGIN = 1.3;
 export const INFILL_PIPE_INSET_FLOOR = 0.62;
 export function infillPipeRadius(graph, opts = {}) {
@@ -1085,7 +1179,7 @@ export function infillPipeRadius(graph, opts = {}) {
     if (dirs.length < 2) return 0;
     let theta = Math.PI;
     for (let x = 0; x < dirs.length; x++) for (let y = x + 1; y < dirs.length; y++) theta = Math.min(theta, Math.acos(Math.max(-1, Math.min(1, vdot(dirs[x], dirs[y])))));
-    return margin * Math.max(floor, 1 / Math.tan(Math.max(theta, 1e-9) / 2));
+    return (opts.nodeScale ? opts.nodeScale[v] : 1) * margin * Math.max(floor, 1 / Math.tan(Math.max(theta, 1e-9) / 2));
   });
   let ceiling = Infinity, binding = null, total = 0;
   graph.struts.forEach((s, i) => {
@@ -1098,6 +1192,192 @@ export function infillPipeRadius(graph, opts = {}) {
   const want = (opts.fraction ?? 0.12) * strutLength;
   const roof = Number.isFinite(ceiling) ? 0.96 * ceiling : Infinity;
   return { ceiling: Number.isFinite(ceiling) ? ceiling : null, binding, radius: Math.min(want, roof), clamped: want > roof };
+}
+
+// Thickness along a strut
+//
+// FLARE. A strut bent between two joints carries no moment at its middle and
+// the most at its ends, so the material belongs there: the radius rises
+// smoothly from the strut's middle to radius x (1 + flare) at the joint. A
+// joint is a node where three or more struts meet; two struts in line are one
+// tube and a free end would grow a knob.
+// A node is never thicker than the plain strut or its own depth, whichever is
+// more: neither flare nor grading carries the lattice further out of the body
+// than plain struts reach. On the skin, where the depth is none, that is the
+// plain strut.
+// Past INFILL_FLARE_MAX percent a joint is a bead on a neck, not a web.
+export const INFILL_FLARE_MAX = 40;
+export const infillFlareRise = (u) => 1 - smoothUnit(u);
+export const infillJointFlare = (radius, depth, percent) => Math.max(0, Math.min(percent / 100, depth / radius - 1));
+
+// The depth of the body's deepest point, climbed to from the deepest lattice
+// nodes (the lattice leaves no pocket wider than a cell): a compass search
+// whose step halves until it is under a thousandth of the body.
+function deepestDepth(graph, body, grid, depths) {
+  const depthAt = (p) => { const c = closestOnBody(body, grid, p); return c ? c.d : 0; };
+  const order = depths.map((d, i) => [d, i]).filter(([d]) => d > 0).sort((x, y) => y[0] - x[0] || x[1] - y[1]).slice(0, 3);
+  const diag = vdist(body.bbox.min, body.bbox.max);
+  let best = 0;
+  for (const [d0, i] of order) {
+    let p = graph.nodes[i].p, d = d0;
+    for (let step = d0 / 2; step > 1e-3 * diag; ) {
+      let moved = false;
+      for (let k = 0; k < 6; k++) {
+        const q = p.slice(); q[k >> 1] += k & 1 ? -step : step;
+        // A step shorter than the present depth cannot leave the body.
+        const dq = step < d ? depthAt(q) : 0;
+        if (dq > d * (1 + 1e-9)) { p = q; d = dq; moved = true; break; }
+      }
+      if (!moved) step /= 2;
+    }
+    best = Math.max(best, d);
+  }
+  return best;
+}
+
+// Room for a flared joint. Where the body cuts a strut short, the joint at its
+// inner end has no room to swell: a fat neighbor at right angles takes up the
+// stub's whole length. Those joints slide inward, off the skin node (which
+// stays) and off the surface, until the stub holds both its joints' pull-backs
+// and the joint its own radius. Joints share what room there is; none moves
+// more than INFILL_ROOM_REACH of the strut length, and one whose struts would
+// leave the body stays. The slide eases in with Flare (over
+// INFILL_ROOM_FULL percent), so no topology changes along the slider.
+// `share` is, by strut id, how much of a moved strut its first length was: the
+// part a pipe fits the plain radius in, so the room goes to the joints alone
+// and no strut or skin joint is thicker for it.
+export const INFILL_ROOM_REACH = 0.3;
+export const INFILL_ROOM_FULL = 50;
+export const INFILL_ROOM_SLACK = 1.1;
+export const INFILL_ROOM_LEAN = 1.2;
+export function infillMakeRoom(graph, body, opts) {
+  const { flare, radius, strutLength, grid } = opts;
+  const ease = smoothUnit(flare / INFILL_ROOM_FULL);
+  if (!(ease > 0) || !(radius > 0)) return { graph, moved: 0, share: new Map() };
+  const inc = graph.nodes.map(() => []);
+  graph.struts.forEach((s, i) => { inc[s.a].push(i); inc[s.b].push(i); });
+  const core = graph.nodes.map((n, i) => n.kind !== 'skin' && inc[i].length > 2);
+  const scale = opts.cellScale ?? (() => 1);
+  const big = graph.nodes.map((n, i) => radius * (core[i] ? 1 + flare / 100 : 1));
+  const start = graph.nodes.map((n) => n.p), pos = start.slice();
+  const pull = (v, size = big[v]) => {
+    const dirs = inc[v].map((i) => { const s = graph.struts[i]; return vnorm(vsub(pos[s.a === v ? s.b : s.a], pos[v])); });
+    let most = -1;
+    for (let x = 0; x < dirs.length; x++) for (let y = x + 1; y < dirs.length; y++) most = Math.max(most, vdot(dirs[x], dirs[y]));
+    const theta = Math.acos(Math.min(0.97, most));
+    return inc[v].length < 2 ? 0 : INFILL_PIPE_HULL_MARGIN * Math.max(INFILL_PIPE_INSET_FLOOR, 1 / Math.tan(theta / 2)) * size;
+  };
+  const plain = pos.map((_, v) => pull(v, radius));
+  for (let round = 0; round < 24; round++) {
+    const push = pos.map(() => [0, 0, 0]);
+    const need = pos.map((_, v) => pull(v));
+    let worst = 0;
+    for (const s of graph.struts) {
+      if (!core[s.a] && !core[s.b]) continue;
+      const d = vsub(pos[s.b], pos[s.a]), L = vlen(d), lack = INFILL_ROOM_SLACK * (need[s.a] + need[s.b]) - L;
+      if (!(lack > 0) || !(L > 0)) continue;
+      worst = Math.max(worst, lack);
+      const u = vscale(d, 1 / L), both = core[s.a] && core[s.b];
+      if (core[s.a]) push[s.a] = vsub(push[s.a], vscale(u, both ? lack / 2 : lack));
+      if (core[s.b]) push[s.b] = vadd(push[s.b], vscale(u, both ? lack / 2 : lack));
+    }
+    for (let v = 0; v < pos.length; v++) {
+      if (!core[v]) continue;
+      const c = closestOnBody(body, grid, pos[v], big[v]);
+      if (c && c.d > 0 && c.d < big[v]) { push[v] = vadd(push[v], vscale(vsub(pos[v], c.p), (big[v] - c.d) / c.d)); worst = Math.max(worst, big[v] - c.d); }
+    }
+    if (!(worst > 0.01 * radius)) break;
+    for (let v = 0; v < pos.length; v++) {
+      if (!core[v]) continue;
+      const off = vsub(vadd(pos[v], vscale(push[v], 0.5)), start[v]), L = vlen(off), most = INFILL_ROOM_REACH * strutLength * scale(start[v]);
+      pos[v] = vadd(start[v], L > most ? vscale(off, most / L) : off);
+    }
+  }
+  let moved = 0;
+  for (let v = 0; v < pos.length; v++) if (core[v]) pos[v] = vlerp(start[v], pos[v], ease);
+  // Putting one joint back can carry a neighbor's strut out, so until none does.
+  for (let again = true; again;) {
+    again = false;
+    for (const s of graph.struts) {
+      if (pos[s.a] === start[s.a] && pos[s.b] === start[s.b]) continue;
+      if (strutStaysInside(body, grid, pos[s.a], pos[s.b])) continue;
+      pos[s.a] = start[s.a]; pos[s.b] = start[s.b]; again = true;
+    }
+  }
+  const nodes = graph.nodes.map((n, v) => { if (pos[v] === start[v] || !(vdist(pos[v], start[v]) > 1e-9 * strutLength)) return n; moved++; return { ...n, p: pos[v] }; });
+  // The slide leans a joint's arms together, which pulls each back further: the
+  // plain fit gets that much more of the strut, and INFILL_ROOM_LEAN over: the
+  // pull-back here is each joint's tightest pair, and a joint whose arms lean
+  // unevenly needs more. Without it inner struts thin to a neck.
+  const leant = pos.map((_, v) => pull(v, radius));
+  const share = new Map(graph.struts.map((s) => {
+    const was = vdist(start[s.a], start[s.b]), now = vdist(pos[s.a], pos[s.b]), need = plain[s.a] + plain[s.b];
+    return [s.id, now > 0 && need > 0 ? Math.min(1, (now > was * (1 + 1e-9) ? INFILL_ROOM_LEAN : 1) * was / now * (leant[s.a] + leant[s.b]) / need) : 1];
+  }));
+  return { graph: moved ? { nodes, struts: graph.struts } : graph, moved, share };
+}
+
+// Flare and thickness Grading as numbers per node, or null when neither is
+// asked: { flare, nodes: [{ grade, depth, joint }] }. `grade` scales the
+// radius at the node, `depth` is an inner node's distance to the surface
+// (null on the skin), `joint` whether three or more struts meet there. With
+// flare, `share` is each strut's part before room was made (infillMakeRoom).
+export function infillThickness(graph, body, opts = {}) {
+  const flare = Math.max(0, Math.min(INFILL_FLARE_MAX, Number(opts.flare) || 0));
+  const axis = gradeAxis(opts), amount = Number(opts.gradeAmount) || 0;
+  const graded = amount !== 0 && (axis >= 0 || opts.grade === 'skin');
+  if (!flare && !graded) return null;
+  const grid = opts.grid ?? buildTriGrid(body, meanStrutLength(graph));
+  const deg = graph.nodes.map(() => 0);
+  for (const s of graph.struts) { deg[s.a]++; deg[s.b]++; }
+  const depth = graph.nodes.map((n) => { if (n.kind === 'skin') return null; const c = closestOnBody(body, grid, n.p); return c ? c.d : null; });
+  let weight = () => 0;
+  if (graded && axis >= 0) { const w = axisRamp(body.bbox, axis, opts.gradeReach).weight; weight = (i) => w(graph.nodes[i].p[axis]); }
+  else if (graded) {
+    const reach = opts.gradeReach > 0 ? opts.gradeReach : deepestDepth(graph, body, grid, depth.map((d) => d ?? 0)) || 1;
+    weight = (i) => smoothUnit(1 - (depth[i] ?? 0) / reach);
+  }
+  return { flare, nodes: graph.nodes.map((n, i) => ({ grade: infillGradeSize(1, weight(i), graded ? amount : 0), depth: depth[i], joint: deg[i] > 2 })), ...(flare && opts.share ? { share: graph.struts.map((s) => opts.share.get(s.id) ?? 1) } : {}) };
+}
+
+// The Cells value to build: the one `asked`, or where `tryAt(value)` returns
+// null, the first value stepping back toward 0 that builds. Null where 0 fails
+// too, as no Cells value is then at fault. { value, built }.
+export const INFILL_CELL_STEP = 5;
+export function infillHoldCells(asked, tryAt) {
+  const first = tryAt(asked);
+  if (first) return { value: asked, built: first };
+  const none = tryAt(0);
+  if (!none) return null;
+  const dir = Math.sign(asked);
+  for (let m = Math.ceil(Math.abs(asked) / INFILL_CELL_STEP) - 1; m > 0; m--) { const built = tryAt(dir * m * INFILL_CELL_STEP); if (built) return { value: dir * m * INFILL_CELL_STEP, built }; }
+  return { value: 0, built: none };
+}
+
+// Each strut's factors on the shared `radius`: { a, b } the graded factor at
+// its two ends, { fa, fb } the flare there. `nodeScale` is each node's whole
+// factor.
+export function infillStrutFactors(thickness, ends, radius) {
+  const node = thickness.nodes.map((n) => {
+    const most = n.depth == null ? 1 : radius > 0 ? Math.max(1, n.depth / radius) : Infinity;
+    const k = Math.min(n.grade, most);
+    return { k, f: n.joint ? infillJointFlare(k, most, thickness.flare) : 0 };
+  });
+  return { struts: ends.map(([a, b]) => ({ a: node[a].k, b: node[b].k, fa: node[a].f, fb: node[b].f })), nodeScale: node.map((n) => n.k * (1 + n.f)) };
+}
+// How many inner joints are drawn under INFILL_JOINT_SHORT of the thickness
+// asked of them. `tubes` is each drawn strut's radius at its two ends,
+// { rail, ends }, rails in the order of `ends`. A joint is as thick as its
+// thickest strut.
+export const INFILL_JOINT_SHORT = 0.9;
+export function infillThinJoints(thickness, ends, radius, tubes) {
+  const drawn = thickness.nodes.map(() => null);
+  for (const t of tubes) ends[t.rail].forEach((v, e) => { drawn[v] = Math.max(drawn[v] ?? 0, t.ends[e]); });
+  return thickness.nodes.filter((n, i) => n.joint && n.depth != null && drawn[i] != null && drawn[i] < INFILL_JOINT_SHORT * radius * n.grade * (1 + thickness.flare / 100)).length;
+}
+// The factor at t in 0..1 along a strut.
+export function infillFactorAt(s, t) {
+  return (s.a + (s.b - s.a) * t) * (1 + s.fa * infillFlareRise(2 * t) + s.fb * infillFlareRise(2 * (1 - t)));
 }
 
 // Skin net
@@ -1164,8 +1444,11 @@ function makeHeap() {
   };
 }
 
-// Groups points closer than `r` (transitively), by a hash of cell r.
-function clusterPoints(points, r) {
+// Groups points closer than `r` (transitively), by a hash of cell r; with
+// `scaleAt`, closer than r x scaleAt at their middle.
+function clusterPoints(points, r0, scaleAt = null) {
+  const r = scaleAt ? r0 * points.reduce((m, p) => Math.max(m, scaleAt(p)), 0) : r0;
+  const near = scaleAt ? (a, b) => r0 * scaleAt(vlerp(a, b, 0.5)) : () => r;
   const n = points.length;
   const parent = Array.from({ length: n }, (_, i) => i);
   const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
@@ -1175,7 +1458,7 @@ function clusterPoints(points, r) {
     const c = p.map((v) => Math.floor(v / r));
     for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
       const list = cells.get(key([c[0] + dx, c[1] + dy, c[2] + dz]));
-      if (list) for (const j of list) if (vdist(points[j], p) < r) parent[find(i)] = find(j);
+      if (list) for (const j of list) if (vdist(points[j], p) < near(points[j], p)) parent[find(i)] = find(j);
     }
     const k = key(c);
     if (!cells.has(k)) cells.set(k, []);
@@ -1213,7 +1496,7 @@ export function skinNet(graph, body, opts = {}) {
   let struts = graph.struts.map((s) => ({ ...s }));
   const skinIdx = [];
   nodes.forEach((n, i) => { if (n.kind === 'skin') skinIdx.push(i); });
-  const cl = clusterPoints(skinIdx.map((i) => nodes[i].p), mergeLength);
+  const cl = clusterPoints(skinIdx.map((i) => nodes[i].p), mergeLength, opts.cellScale);
   const rep = new Map();
   let joined = 0;
   skinIdx.forEach((ni, k) => {
@@ -1257,7 +1540,7 @@ export function skinNet(graph, body, opts = {}) {
   if (sites.length < 2) return { graph: { nodes, struts }, report: { skinNodes: sites.length, skinStruts: 0, joined, ms: Math.round(nowMs() - t0) } };
 
   // 2. Regions on the refined surface.
-  const h = opts.surfaceStep ?? strutLength / 4;
+  const h = opts.surfaceStep ?? strutLength * (opts.cellLeast ?? 1) / 4;
   const S = refineBodySurface(body, h);
   const nv = S.positions.length / 3;
   const adj = Array.from({ length: nv }, () => []);
@@ -1378,7 +1661,7 @@ function givenSkin(graph, body, grid, opts, t0) {
     if (n.kind !== 'skin' || n.id.startsWith('g:')) return;
     let best = -1, bd = Infinity;
     for (const gi of netIdx) { const d = vdist(nodes[gi].p, n.p); if (d < bd) { bd = d; best = gi; } }
-    if (best >= 0 && bd <= tol) { redirect.set(ni, best); snapped++; return; }
+    if (best >= 0 && bd <= (opts.cellScale ? tol * opts.cellScale(n.p) : tol)) { redirect.set(ni, best); snapped++; return; }
     // Split the nearest net edge at the foot of this node.
     let be = -1, bt = 0, bdist = Infinity;
     netEdges.forEach(([a, b], ei) => {
@@ -1766,15 +2049,19 @@ export function buildInfill(mesh, opts = {}) {
   const boundary = opts.boundary ?? INFILL_DEFAULTS.boundary;
   const skinOn = (opts.skin ?? INFILL_DEFAULTS.skin) && boundary !== 'cells';
   const skinSource = infillSkinSource(cell, boundary, opts.skinSource);
-  const clip = clipGraphToBody(lat.graph, body, { ...opts, boundary, strutLength, faceSkin: skinOn && skinSource === 'faces' });
+  const warp = infillCellWarp(body.bbox, opts);
+  const cells = warp ? { cellScale: warp.scale, cellLeast: warp.least } : {};
+  const clip = clipGraphToBody(lat.graph, body, { ...opts, ...cells, boundary, strutLength, faceSkin: skinOn && skinSource === 'faces' });
   let graph = clip.graph;
   let skinReport = null;
   if (skinOn && skinSource === 'faces') {
     skinReport = { source: 'faces', skinNodes: graph.nodes.filter((n) => n.kind === 'skin').length, skinStruts: graph.struts.filter((s) => s.kind === 'skin').length };
   } else if (skinOn) {
-    const sk = skinNet(graph, body, { source: skinSource, net: opts.net, snapTolerance: opts.snapTolerance, strutLength, grid: clip.grid, mergeLength: (opts.mergeFraction ?? INFILL_DEFAULTS.mergeFraction) * strutLength });
+    const sk = skinNet(graph, body, { source: skinSource, net: opts.net, snapTolerance: opts.snapTolerance, strutLength, ...cells, grid: clip.grid, mergeLength: (opts.mergeFraction ?? INFILL_DEFAULTS.mergeFraction) * strutLength });
     graph = sk.graph; skinReport = { source: skinSource, ...sk.report };
   }
+  let share = null;
+  if (Number(opts.flare) > 0) ({ graph, share } = infillMakeRoom(graph, body, { flare: Math.min(INFILL_FLARE_MAX, Number(opts.flare)), radius: 0.12 * strutLength, strutLength, grid: clip.grid, ...cells }));
   // Relax pairs each node's struts most-opposite first, so a strut dropped
   // for its angle re-pairs the ones left: a strut that kept its chord can
   // meet one that now runs through toward it, 0 degrees apart (diamond in a
@@ -1800,6 +2087,7 @@ export function buildInfill(mesh, opts = {}) {
   const ov = applyInfillOverrides(graph, opts.overrides || {});
   graph = ov.graph;
   const curves = infillCurves(graph, { detail: opts.detail, relax: opts.relax, body, grid: clip.grid });
+  const thickness = infillThickness(graph, body, { ...opts, grid: clip.grid, share });
   let minLen = Infinity, maxLen = 0;
   for (const s of graph.struts) { const L = vdist(graph.nodes[s.a].p, graph.nodes[s.b].p); if (L < minLen) minLen = L; if (L > maxLen) maxLen = L; }
   const report = {
@@ -1816,11 +2104,11 @@ export function buildInfill(mesh, opts = {}) {
     clip: clip.report,
     skin: skinReport,
     shallowRemoved: angle.removed,
-    pipe: infillPipeRadius(graph, { strutLength }),
+    pipe: infillPipeRadius(graph, { strutLength, ...(thickness ? { nodeScale: infillStrutFactors(thickness, [], 0.12 * strutLength).nodeScale } : {}) }),
     orphans: ov.orphans,
     body: { triangles: body.triangles, volume: body.volume, area: body.area, bbox: body.bbox },
     ms: Math.round(nowMs() - t0),
   };
   if (!graph.struts.length) return { ok: false, reason: 'no strut fits inside this body at this Size; lower Size', report };
-  return { ok: true, graph, curves, frame: lat.frame, report };
+  return { ok: true, graph, curves, frame: lat.frame, report, ...(thickness ? { thickness } : {}) };
 }

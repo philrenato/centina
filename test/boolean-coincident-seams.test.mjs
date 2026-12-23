@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert';
+import { solidBoolean } from '../kernel/solidbool.mjs';
 import { booleanSolids } from '../kernel/boolean.mjs';
 import { intersectSurfacesComplete } from '../kernel/ssi.mjs';
 import { globalCurveInterp } from '../kernel/interpolate.mjs';
@@ -192,11 +193,10 @@ test('the same pair with its seams rotated off the cut still closes, and the pas
     const a = (deg * Math.PI) / 180;
     return [Math.hypot(9, 3) * Math.cos(a), Math.hypot(9, 3) * Math.sin(a), 5];
   };
-  for (const deg of [30, 60, 90, 150]) {
+  for (const deg of [0, 30, 60, 90, 150]) {
     const A = ball([0, 0, 0]), B = ball(rot(deg));
-    const curves = cutCurves(A, B);
-    assert.equal(curves.length, 1, `azimuth ${deg}: expected one intersection circle`);
-    const res = booleanSolids(A, B, curves, 'union');
+    const res = solidBoolean(A, B, 'union');
+    assert.equal(res.curveCount, 1, `azimuth ${deg}: expected one intersection circle`);
     assert.ok(res.ok, `azimuth ${deg}: ${res.reason || res.verdict}`);
     assert.equal(res.stats.nakedEdgeCount, 0, `azimuth ${deg} left naked edges`);
     assert.equal(res.stats.chi, 2, `azimuth ${deg} is not a topological sphere`);

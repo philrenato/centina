@@ -11,10 +11,15 @@
 #       --shallow-submodules https://github.com/mcneel/rhino3dm.git rhino3dm-src
 #     cd rhino3dm-src && git apply <this-repo>/vendor/rhino3dm/brep_authoring.patch
 #     git apply <this-repo>/vendor/rhino3dm/subd_authoring.patch
+#     git apply <this-repo>/vendor/rhino3dm/annotation_authoring.patch
+#     git apply <this-repo>/vendor/rhino3dm/trim_curve.patch
 #
 # `brep_authoring.patch` and `subd_authoring.patch` (SubD.addVertex/addFace4/
 # addFace/setEdgeCrease/setEdgeSharpness/updateUnsetTagsAndSectorCoefficients/
-# isValid — a SubD can be built and written, not only read) are the only local changes to that tree. The toolchain is emcc,
+# isValid — a SubD can be built and written, not only read) and `annotation_authoring.patch`
+# (File3dmObjectTable.addLinearDimension, DimLinear.measurement / userText — an aligned
+# linear dimension can be written and its measured value and text read back) and `trim_curve.patch`
+# (BrepTrim.uvSamples — a trim's 2-D curve in the surface's NURBS parameters) are the only local changes to that tree. The toolchain is emcc,
 # cmake and python3 — no emsdk directory and no EMSDK env var needed.
 # Homebrew's emscripten runs on whichever python3 is first on PATH and
 # refuses 3.9 (the Xcode one): put /opt/homebrew/opt/python@3.14/bin first
@@ -60,6 +65,12 @@ strings -a "$BUILD/rhino3dm.wasm" | grep -qx "newTrim" \
 strings -a "$BUILD/rhino3dm.wasm" | grep -qx "addFace4" \
   || { echo "REFUSE: built wasm has no addFace4 — the subd authoring patch is not in this build"; exit 1; }
 
+strings -a "$BUILD/rhino3dm.wasm" | grep -qx "addLinearDimension" \
+  || { echo "REFUSE: built wasm has no addLinearDimension — the annotation authoring patch is not in this build"; exit 1; }
+
+strings -a "$BUILD/rhino3dm.wasm" | grep -qx "uvSamples" \
+  || { echo "REFUSE: built wasm has no uvSamples — the trim curve patch is not in this build"; exit 1; }
+
 # The worker imports an ES module; McNeel's output is UMD. One appended line is
 # the whole difference.
 { cat "$BUILD/rhino3dm.js"; printf '\nexport default rhino3dm;\n'; } > "$DEST/rhino3dm.module.js"
@@ -68,6 +79,21 @@ cp "$BUILD/rhino3dm.wasm" "$DEST/rhino3dm.wasm"
 # the ES module above takes emscripten's ENVIRONMENT_IS_NODE branch and calls a
 # bare `require`, which an ES module does not have.
 cp "$BUILD/rhino3dm.js" "$DEST/rhino3dm.cjs"
+
+# The compiler's __FILE__ strings carry the builder's source path, which must not
+# ship. Each is cut back to its path inside the tree and NUL-padded to its old
+# length, so no offset in the binary moves.
+python3 - "${SRC:A}" "$DEST/rhino3dm.wasm" <<'PY'
+import re, sys
+root, path = sys.argv[1].encode() + b'/', sys.argv[2]
+data = open(path, 'rb').read()
+cut = lambda m: m.group(1) + b'\0' * (len(root))
+out, n = re.subn(re.escape(root) + rb'([^\0]*)', cut, data)
+assert len(out) == len(data)
+open(path, 'wb').write(out)
+print(f'scrubbed {n} source paths')
+PY
+if strings -a "$DEST/rhino3dm.wasm" | grep -qE "/(Users)/"; then echo "REFUSE: the wasm still names a home directory"; exit 1; fi
 
 echo "installed:"
 ls -la "$DEST"/rhino3dm.module.js "$DEST"/rhino3dm.wasm "$DEST"/rhino3dm.cjs

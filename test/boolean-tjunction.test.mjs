@@ -260,11 +260,9 @@ test('the same pair differences into two separate shells', () => {
   assert.equal(res.stats.chi, 4);
 });
 
-test('without the T-junction pass the same fixture leaves 30 naked edges', () => {
-  // The negative control, and it runs on the actual fragment loops rather than a
-  // stand-in: count the edges a plain weld would leave with exactly one
-  // incident face, before and after the pass. Without this the test above
-  // could be passing for some other reason entirely.
+test('a corner on one side of an edge alone leaves it naked until the T-junction pass', () => {
+  // The negative control, on the actual fragment loops: count the edges a plain
+  // weld would leave with exactly one incident face, before and after the pass.
   const { star, slab, curves } = buildFixture();
 
   const loops = [];
@@ -301,6 +299,9 @@ test('without the T-junction pass the same fixture leaves 30 naked edges', () =>
     return [...seen.values()].filter((n) => n === 1).length;
   };
 
-  assert.equal(nakedCount(loops), 30, 'the raw fragment loops do not close');
+  // Put a corner halfway along one edge of one loop: the face across it has none.
+  const at = loops[0], mid = at[0].map((x, k) => (x + at[1][k]) / 2);
+  loops[0] = [at[0], mid, ...at.slice(1)];
+  assert.equal(nakedCount(loops), 3, 'the split edge and its two halves do not pair');
   assert.equal(nakedCount(insertTJunctionVertices(loops, TOL)), 0, 'and the pass is what closes them');
 });

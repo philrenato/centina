@@ -276,6 +276,100 @@ export function matchEdge(base, baseEdge, target, targetEdge, opts = {}) {
   return { ok: true, net, order: 1, blend, orientation };
 }
 
+// The same surface with its along-the-edge direction run the other way. Two edges
+// that run opposite ways share a knot vector only once one of them is turned:
+// pairing row k with row n-1-k puts the right points at the wrong parameters
+// unless the knots are symmetric.
+export function reverseAlong(srf, dir) {
+  const flip = (K) => { const s = K[0] + K[K.length - 1]; return K.map((v) => s - v).reverse(); };
+  if (dir === 'v') return { ...srf, knotsV: flip(srf.knotsV), ctrlNet: srf.ctrlNet.map((r) => r.slice().reverse().map((p) => [...p])) };
+  return { ...srf, knotsU: flip(srf.knotsU), ctrlNet: srf.ctrlNet.slice().reverse().map((r) => r.map((p) => [...p])) };
+}
+
+// The target's own rows continued through the seam into the base.
+//
+// Written on homogeneous rows, so it is exact for rational edges: where the
+// weights vary along the edge (any circle), a second row placed point by point
+// leaves the tangent plane between the control points by whole degrees. Here the
+// base's cross derivatives are the target's under t -> -c t, which is tangent
+// (order 1) or curvature (order 2) continuous at every point of the edge. `c` is
+// one number for the whole edge, chosen so the base keeps its own row spacing.
+//
+// The two edges must already run the same way and share a knot vector along the
+// seam. `ease` carries the change of the edge into the rows behind it, falling
+// to nothing at the last two, so a rim that grows flares along the whole surface
+// and the far rim keeps its place and its direction.
+export function continueAcross(base, baseEdge, target, targetEdge, opts = {}) {
+  const order = opts.order ?? 1, blend = Math.max(0, Math.min(1, opts.blend ?? 1));
+  const side = (srf, edge) => {
+    const acrossU = edge === 'u0' || edge === 'u1', far = edge === 'u1' || edge === 'v1';
+    const K = acrossU ? srf.knotsU : srf.knotsV, p = acrossU ? srf.degU : srf.degV, e = K[K.length - 1];
+    const knots = far ? K.map((v) => e - v).reverse() : K.map((v) => v - K[0]);
+    const n = acrossU ? srf.ctrlNet.length : srf.ctrlNet[0].length, m = acrossU ? srf.ctrlNet[0].length : srf.ctrlNet.length;
+    const at = (r, j) => { const i = far ? n - 1 - r : r; return acrossU ? [i, j] : [j, i]; };
+    return { knots, p, n, m, at, get: (r, j) => { const [i, k] = at(r, j); return srf.ctrlNet[i][k]; } };
+  };
+  const B = side(base, baseEdge), T = side(target, targetEdge);
+  if (B.m !== T.m) return { ok: false, reason: `the two edges carry different control counts (${B.m} and ${T.m})`, net: null };
+  if (B.n < order + 1 || T.n < order + 1 || B.p < order || T.p < order) return { ok: false, reason: 'too few rows across the seam', net: null };
+  const hom = (cp) => { const w = weightOf(cp); return [cp[0] * w, cp[1] * w, cp[2] * w, w]; };
+  const mix = (a, b, s, t) => a.map((v, i) => v * s + b[i] * t);
+  const dT = [], ddT = [];
+  let reachB = 0, reachT = 0;
+  for (let j = 0; j < B.m; j++) {
+    const t0 = hom(T.get(0, j)), t1 = order > 0 ? hom(T.get(1, j)) : t0;
+    const q0 = order > 0 ? mix(t1, t0, T.p / T.knots[T.p + 1], -T.p / T.knots[T.p + 1]) : t0.map(() => 0);
+    dT.push(q0);
+    if (order > 0) {
+      reachT += len(sub(euclid(T.get(1, j)), euclid(T.get(0, j)))) * T.p / T.knots[T.p + 1];
+      reachB += len(sub(euclid(B.get(1, j)), euclid(B.get(0, j)))) * B.p / B.knots[B.p + 1];
+    }
+    if (order === 2) {
+      const s = T.p / (T.knots[T.p + 2] - T.knots[2]), q1 = mix(hom(T.get(2, j)), t1, s, -s);
+      const f = (T.p - 1) / T.knots[T.p + 1];
+      ddT.push(mix(q1, q0, f, -f));
+    }
+  }
+  if (order > 0 && !(reachT > 1e-12)) return { ok: false, reason: 'the target has no direction across this edge', net: null };
+  let c = order > 0 ? reachB / reachT : 0, rows = null;
+  // A weight falling toward zero sends its point to infinity; a shorter reach
+  // keeps every weight a real fraction of its edge's own.
+  for (let tries = 0; tries < 30; tries++, c *= 0.7) {
+    rows = []; let sound = true;
+    for (let j = 0; j < B.m; j++) {
+      const h0 = hom(T.get(0, j)), out = [h0];
+      if (order > 0) out.push(mix(h0, dT[j], 1, -c * B.knots[B.p + 1] / B.p));
+      if (order === 2) {
+        const q1 = mix(dT[j], ddT[j], -c, c * c * B.knots[B.p + 1] / (B.p - 1));
+        out.push(mix(out[1], q1, 1, (B.knots[B.p + 2] - B.knots[2]) / B.p));
+      }
+      if (out.some((h) => !(h[3] > 0.2 * h0[3]))) sound = false;
+      rows.push(out);
+    }
+    if (sound) break;
+    rows = null;
+  }
+  if (!rows) return { ok: false, reason: 'the target bends too sharply at this edge', net: null };
+  const net = cloneNet(base.ctrlNet);
+  const put = (r, j, P, w) => { const [i, k] = B.at(r, j); net[i][k] = [P[0], P[1], P[2], w]; };
+  for (let j = 0; j < B.m; j++) {
+    const was = B.get(0, j), P0 = euclid(was), w0 = weightOf(was);
+    const shift = sub(euclid(T.get(0, j)), P0), dw = weightOf(T.get(0, j)) - w0;
+    for (let r = 0; r < B.n; r++) {
+      const from = B.get(r, j), P = euclid(from), w = weightOf(from);
+      if (r <= order) {
+        const h = rows[j][r], Q = [h[0] / h[3], h[1] / h[3], h[2] / h[3]];
+        put(r, j, lerp(P, Q, blend), w + (h[3] - w) * blend);
+      } else if (opts.ease) {
+        const x = Math.min(1, r / Math.max(1, B.n - 2)), f = (1 - x) * (1 - x) * (1 + 2 * x) * blend;
+        // The weights run on to the far rim only where it already shares them.
+        put(r, j, [P[0] + shift[0] * f, P[1] + shift[1] * f, P[2] + shift[2] * f], w + dw * f);
+      }
+    }
+  }
+  return { ok: true, net, order, blend, orientation: 'aligned' };
+}
+
 // Tangent deviation, measured on the surfaces themselves rather than
 // inferred from the control net. The angle between the two cross-boundary
 // derivatives at a shared parameter: 180 degrees is tangent-continuous, because

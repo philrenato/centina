@@ -187,11 +187,15 @@ test('fixture E: swapping the arguments returns the same component set', () => {
   assert.equal(key(ab), key(ba), 'the same curves, not merely the same count');
 });
 
-test('completeness is reported: interior loops are searched, not proven', () => {
-  const r = intersectSurfacesComplete(planeAtZ(100, 10), cylinder(30, 'z', -50, 50));
+test('completeness is proven where the search settles every pair, and said when it does not', () => {
+  const p = planeAtZ(100, 10), c = cylinder(30, 'z', -50, 50);
+  const r = intersectSurfacesComplete(p, c);
   assert.equal(r.ok, true);
-  assert.equal(r.loopSearchProven, false,
-    'boundary seeding is exhaustive by construction; the interior-loop half needs the normal-cone proof, which is NOT built — a caller must not be able to assume otherwise');
+  assert.equal(r.loopSearchProven, true);
+  // A search stopped early must not claim a proof.
+  const cut = intersectSurfacesComplete(p, c, { searchBudget: 2 });
+  assert.equal(cut.loopSearchProven, false);
+  assert.ok(cut.unresolved.length > 0, 'and it names where it stopped');
 });
 
 test('two surfaces that do not meet refuse, rather than inventing a component', () => {

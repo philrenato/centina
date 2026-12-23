@@ -168,7 +168,7 @@ export function projectPointsToSurfaceUV(pts, srf, opts = {}) {
   const uv = [];
   let seed = closestPointOnSurface(srf, pts[0]);
   if (seed.distance > tolerance) {
-    return { ok: false, reason: `curve is not on the surface — sample 0 is ${seed.distance.toFixed(6)} away, above tolerance ${tolerance}` };
+    return { ok: false, reason: `curve is not on the surface — sample 0 is ${seed.distance.toFixed(6)} away, above tolerance ${tolerance}`, at: pts[0] };
   }
   uv.push([seed.u, seed.v]);
   let prevU = seed.u, prevV = seed.v;
@@ -196,7 +196,7 @@ export function projectPointsToSurfaceUV(pts, srf, opts = {}) {
       if (cold.distance <= tolerance) refined = cold;
     }
     if (refined.distance > tolerance) {
-      return { ok: false, reason: `curve is not on the surface — sample ${i} is ${refined.distance.toFixed(6)} away, above tolerance ${tolerance} (re-seeded from scratch and it still missed, so this is the geometry and not the search)` };
+      return { ok: false, reason: `curve is not on the surface — sample ${i} is ${refined.distance.toFixed(6)} away, above tolerance ${tolerance} (re-seeded from scratch and it still missed, so this is the geometry and not the search)`, at: pts[i] };
     }
     uv.push([refined.u, refined.v]);
     prevU = refined.u; prevV = refined.v;
@@ -362,10 +362,18 @@ export function segmentsIntersect(p0, p1, p2, p3) {
 export function polylineSelfIntersects(loop) {
   const n = loop.length;
   if (n < 3) return false;
+  const box = new Float64Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    const p = loop[i], q = loop[(i + 1) % n];
+    box[4 * i] = Math.min(p[0], q[0]); box[4 * i + 1] = Math.max(p[0], q[0]);
+    box[4 * i + 2] = Math.min(p[1], q[1]); box[4 * i + 3] = Math.max(p[1], q[1]);
+  }
   for (let i = 0; i < n; i++) {
     const a0 = loop[i], a1 = loop[(i + 1) % n];
+    const x0 = box[4 * i], x1 = box[4 * i + 1], y0 = box[4 * i + 2], y1 = box[4 * i + 3];
     for (let j = i + 1; j < n; j++) {
-      if (j === i) continue;
+      const k = 4 * j;
+      if (box[k] > x1 || box[k + 1] < x0 || box[k + 2] > y1 || box[k + 3] < y0) continue;
       const shareEndpoint = j === (i + 1) % n || i === (j + 1) % n || i === j;
       if (shareEndpoint) continue;
       const b0 = loop[j], b1 = loop[(j + 1) % n];

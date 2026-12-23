@@ -21,7 +21,7 @@
 // measures the returned curve against the original points by the same
 // conservative rule (see `maxDeviationFromCurve`) and refuses rather than
 // return a curve that misses its bound.
-import { findSpan, basisFuns } from './basis.mjs';
+import { findSpan, basisFuns, basisFunsInto } from './basis.mjs';
 import { chordLengthParams, solveLinearSystem, averagingKnotVector, interpAtParams } from './interpolate.mjs';
 import { curvePoint, reverseCurve } from './curve.mjs';
 import { fitLine, fitCircle, fitEllipse } from './refit.mjs';
@@ -54,31 +54,94 @@ import { makeLine, makeCircle, makeEllipse } from './primitives.mjs';
 // swinging between them — is handled by `corridorExcess` below, which measures
 // the other direction with the sagitta the data implies subtracted.
 export function maxDeviationFromCurve(points, crv, opts = {}) {
-  const samplesPerPoint = opts.samplesPerPoint ?? 4;
+  const at = curveEvaluator(crv), c = [0, 0, 0];
+  const samplesPerPoint = opts.samplesPerPoint ?? 4, stopAbove = opts.stopAbove ?? Infinity; // a caller with a bound needs no more once it is passed
   const p = crv.degree, U = crv.knots;
   const t0 = U[p], t1 = U[U.length - 1 - p];
   const n = Math.max(64, points.length * samplesPerPoint);
   const ts = [], poly = [];
-  for (let i = 0; i <= n; i++) { const t = t0 + (t1 - t0) * (i / n); ts.push(t); poly.push(curvePoint(crv, t)); }
-  const distSq = (t, q) => { const c = curvePoint(crv, t); const dx = c[0] - q[0], dy = c[1] - q[1], dz = c[2] - q[2]; return dx * dx + dy * dy + dz * dz; };
-  let worst = 0;
+  for (let i = 0; i <= n; i++) { const t = t0 + (t1 - t0) * (i / n); ts.push(t); poly.push(at(t, [0, 0, 0])); }
+  const distSq = (t, q) => { at(t, c); const dx = c[0] - q[0], dy = c[1] - q[1], dz = c[2] - q[2]; return dx * dx + dy * dy + dz * dz; };
+  let worst = 0, worstSq = 0;
+  const boxes = segmentBoxes(poly, poly.length - 1);
 
-  // Bracket on the sampled polyline, then refine on the curve itself.
+  // Bracket on the sampled polyline, then refine on the curve itself. A point
+  // is done as soon as the curve is seen within the worst distance so far: it
+  // cannot raise the answer, which still bounds it.
+  let hint = 0;
   for (const q of points) {
-    let bestSeg = 0, best = Infinity;
-    for (let i = 0; i < poly.length - 1; i++) {
-      const d = pointSegmentDistanceSq(q, poly[i], poly[i + 1]);
-      if (d < best) { best = d; bestSeg = i; }
+    const bestSeg = hint = nearestSegment(q, poly, boxes, hint);
+    let lo = ts[Math.max(0, bestSeg - 1)], hi = ts[Math.min(n, bestSeg + 2)], within = false;
+    // The foot on the bracketing chord, carried along the curve by that chord's own
+    // speed, settles most points in two or three looks.
+    const A = poly[bestSeg], B = poly[bestSeg + 1], T = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], TT = T[0] * T[0] + T[1] * T[1] + T[2] * T[2], dt = ts[bestSeg + 1] - ts[bestSeg];
+    for (let k = 0, t = ts[bestSeg], at3 = A; TT > 0 && k < 6; k++) {
+      const step = (((q[0] - at3[0]) * T[0] + (q[1] - at3[1]) * T[1] + (q[2] - at3[2]) * T[2]) / TT) * dt;
+      t = Math.min(hi, Math.max(lo, t + step));
+      if (distSq(t, q) <= worstSq) { within = true; break; }
+      at3 = c;
+      if (Math.abs(step) < 1e-9 * dt) break;
     }
-    let lo = ts[Math.max(0, bestSeg - 1)], hi = ts[Math.min(n, bestSeg + 2)];
-    for (let it = 0; it < 60 && hi - lo > 1e-15; it++) {
+    for (let it = 0; !within && it < 60 && hi - lo > 1e-15; it++) {
       const a = lo + (hi - lo) / 3, b = hi - (hi - lo) / 3;
-      if (distSq(a, q) < distSq(b, q)) hi = b; else lo = a;
+      const da = distSq(a, q), db = distSq(b, q);
+      if (da <= worstSq || db <= worstSq) { within = true; break; }
+      if (da < db) hi = b; else lo = a;
     }
-    const d = Math.sqrt(distSq(0.5 * (lo + hi), q));
-    if (d > worst) worst = d;
+    if (within) continue;
+    const dSq = distSq(0.5 * (lo + hi), q);
+    if (dSq > worstSq) { worstSq = dSq; worst = Math.sqrt(dSq); if (worst > stopAbove) return worst; }
   }
   return worst;
+}
+
+// Boxes round runs of SEGMENT_RUN consecutive segments, six numbers a run, so a
+// nearest-segment search can pass over a run that cannot hold the answer.
+const SEGMENT_RUN = 16;
+function segmentBoxes(poly, segs) {
+  const out = new Float64Array(6 * Math.ceil(segs / SEGMENT_RUN));
+  for (let r = 0, o = 0; r < segs; r += SEGMENT_RUN, o += 6) {
+    for (let k = 0; k < 3; k++) { out[o + k] = Infinity; out[o + 3 + k] = -Infinity; }
+    for (let i = r, end = Math.min(segs, r + SEGMENT_RUN); i <= end; i++) for (let k = 0; k < 3; k++) {
+      const v = poly[i][k];
+      if (v < out[o + k]) out[o + k] = v;
+      if (v > out[o + 3 + k]) out[o + 3 + k] = v;
+    }
+  }
+  return out;
+}
+// The first segment of `poly` nearest q. `hint` is any segment, tried first so
+// the far runs fall to their boxes; the box test keeps a margin over rounding.
+function nearestSegment(q, poly, boxes, hint) {
+  const segs = poly.length - 1;
+  let bestSeg = hint, best = pointSegmentDistanceSq(q, poly[hint], poly[hint + 1]);
+  for (let r = 0, o = 0; r < segs; r += SEGMENT_RUN, o += 6) {
+    const x = Math.max(0, boxes[o] - q[0], q[0] - boxes[o + 3]), y = Math.max(0, boxes[o + 1] - q[1], q[1] - boxes[o + 4]), z = Math.max(0, boxes[o + 2] - q[2], q[2] - boxes[o + 5]);
+    if (x * x + y * y + z * z > best * (1 + 1e-9)) continue;
+    for (let i = r, end = Math.min(segs, r + SEGMENT_RUN); i < end; i++) {
+      const d = pointSegmentDistanceSq(q, poly[i], poly[i + 1]);
+      if (d < best || (d === best && i < bestSeg)) { best = d; bestSeg = i; }
+    }
+  }
+  return bestSeg;
+}
+
+// curvePoint for a curve asked at many parameters inside its domain: the same
+// arithmetic in the same order, the homogeneous points and the basis row made
+// once, the answer written into `out`.
+function curveEvaluator(crv) {
+  const { degree: p, knots: U } = crv;
+  curvePoint(crv, U[p]); // a curve it refuses is refused here too
+  const Pw = crv.ctrlPts.map(([x, y, z, w]) => [x * w, y * w, z * w, w]);
+  const n = Pw.length - 1, N = new Float64Array(p + 1);
+  return (u, out) => {
+    const span = findSpan(n, p, u, U);
+    basisFunsInto(span, u, p, U, N);
+    let x = 0, y = 0, z = 0, w = 0;
+    for (let i = 0; i <= p; i++) { const cp = Pw[span - p + i], b = N[i]; x += b * cp[0]; y += b * cp[1]; z += b * cp[2]; w += b * cp[3]; }
+    out[0] = x / w; out[1] = y / w; out[2] = z / w;
+    return out;
+  };
 }
 
 function pointSegmentDistanceSq(q, a, b) {
@@ -157,14 +220,19 @@ function corridorExcess(points, crv, closed, tolerance) {
   const p = crv.degree, U = crv.knots;
   const t0 = U[p], t1 = U[U.length - 1 - p];
   const samples = Math.max(64, points.length * 2);
-  let worst = -Infinity;
+  const at = curveEvaluator(crv), c = [0, 0, 0];
+  let worst = -Infinity, near = 0;
   for (let i = 0; i <= samples; i++) {
-    const c = curvePoint(crv, t0 + ((t1 - t0) * i) / samples);
+    at(t0 + ((t1 - t0) * i) / samples, c);
+    // From the segment that answered last, outward round the loop: a sample no
+    // further out than the worst so far cannot raise it and stops there.
     let excess = Infinity;
-    for (let j = 0; j < segs; j++) {
+    const from = near;
+    for (let k = 0; k < segs && excess > worst; k++) {
+      const j = (from + (k & 1 ? (k + 1) >> 1 : segs - (k >> 1))) % segs;
       const d = Math.sqrt(pointSegmentDistanceSq(c, points[j], points[(j + 1) % n]));
       const e = d - (tolerance + h[j]);
-      if (e < excess) excess = e;
+      if (e < excess) { excess = e; near = j; }
     }
     if (excess > worst) worst = excess;
   }
@@ -437,9 +505,10 @@ function tryPrimitive(points, tolerance, closed, opts = {}) {
       }
     }
     let dev;
-    try { dev = maxDeviationFromCurve(points, cand.curve, { closed }); } catch { continue; }
+    try { dev = maxDeviationFromCurve(points, cand.curve, { closed, stopAbove: tolerance }); } catch { continue; }
     if (!Number.isFinite(dev)) continue;
-    if (!best || dev < best.maxDeviation) best = { ...cand, maxDeviation: dev };
+    // The simpler shape stands first; a later one has to fit better by more than rounding.
+    if (!best || dev < best.maxDeviation - tolerance * 1e-6) best = { ...cand, maxDeviation: dev };
   }
   return best && best.maxDeviation <= tolerance ? best : null;
 }

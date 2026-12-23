@@ -80,12 +80,14 @@ export function solveLinearSystem(A, rhsCols) {
     if (Math.abs(pivVal) < 1e-10) {
       throw new Error('solveLinearSystem: matrix is singular — two or more input points coincide (or share a parameter), so no unique curve fits them');
     }
-    for (let c = col; c < n + numB; c++) M[col][c] /= pivVal;
+    // A basis row is nearly all zeros, and a zero takes nothing from any other row.
+    const live = [];
+    for (let c = col; c < n + numB; c++) { M[col][c] /= pivVal; if (M[col][c] !== 0) live.push(c); }
     for (let r = 0; r < n; r++) {
       if (r === col) continue;
       const factor = M[r][col];
       if (factor === 0) continue;
-      for (let c = col; c < n + numB; c++) M[r][c] -= factor * M[col][c];
+      for (const c of live) M[r][c] -= factor * M[col][c];
     }
   }
   const xs = Array.from({ length: numB }, () => new Array(n));

@@ -332,3 +332,54 @@ export function holdCageSelfCollision(base, deformed, strength) {
   });
   return { cage: { ...deformed, vertices }, collided: r.collided, held: r.held, rounds: r.rounds, maxHold, hold };
 }
+
+// Where a triangle mesh passes through itself: { segments: [[p, q], ...],
+// length }, one segment per crossing pair of triangles. `indices` may be null
+// for a plain triangle list. Corners nearer than `weld` are one corner, so a
+// seam or a shared edge is not a crossing; triangles that meet at a corner are
+// never tested against each other.
+//
+// A form with mirror symmetry crosses itself exactly along mesh edges, which a
+// strict edge-through-triangle test reads as a miss. Each corner is therefore
+// moved by a fixed pattern of less than `weld`. Two sheets lying flat on each
+// other touch and do not cross: pairs within 0.06 degrees of parallel are out.
+export function selfCrossings(positions, indices, weld = 1e-4) {
+  const at = new Map(), pos = [], tris = [], count = indices ? indices.length : positions.length / 3;
+  const corner = (i) => {
+    const x = positions[i * 3], y = positions[i * 3 + 1], z = positions[i * 3 + 2];
+    const key = `${Math.round(x / weld)},${Math.round(y / weld)},${Math.round(z / weld)}`;
+    let v = at.get(key);
+    if (v === undefined) { v = pos.length / 3; at.set(key, v); pos.push(...[x, y, z].map((c, k) => c + weld * (((v * 3 + k + 1) * 0.6180339887) % 1 - 0.5))); }
+    return v;
+  };
+  for (let i = 0; i + 2 < count; i += 3) {
+    const [a, b, c] = [0, 1, 2].map((k) => corner(indices ? indices[i + k] : i + k));
+    if (a !== b && b !== c && c !== a) tris.push(a, b, c);
+  }
+  const T = tris.length / 3, segments = [], p = (v) => [pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2]];
+  let length = 0;
+  const cross3 = (e, f) => [e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0]];
+  const normal = (j) => { const [a, b, c] = [0, 1, 2].map((k) => p(tris[j * 3 + k])); return cross3([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]); };
+  const pierce = (i, j, hits) => {
+    const [a, b, c] = [0, 1, 2].map((k) => p(tris[j * 3 + k]));
+    const e = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], f = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    const n = cross3(e, f);
+    const side = (q) => n[0] * (q[0] - a[0]) + n[1] * (q[1] - a[1]) + n[2] * (q[2] - a[2]);
+    for (let k = 0; k < 3; k++) {
+      const v = tris[i * 3 + k], w = tris[i * 3 + (k + 1) % 3];
+      if (!segmentCrossesTriangle(pos, v, w, tris[j * 3], tris[j * 3 + 1], tris[j * 3 + 2])) continue;
+      const P = p(v), Q = p(w), t = side(P) / (side(P) - side(Q));
+      hits.push([P[0] + (Q[0] - P[0]) * t, P[1] + (Q[1] - P[1]) * t, P[2] + (Q[2] - P[2]) * t]);
+    }
+  };
+  for (const key of collidingPairs(pos, tris)) {
+    const i = Math.floor(key / T), j = key - i * T, hits = [], ni = normal(i), nj = normal(j);
+    if (Math.hypot(...cross3(ni, nj)) <= 1e-3 * Math.hypot(...ni) * Math.hypot(...nj)) continue;
+    pierce(i, j, hits); pierce(j, i, hits);
+    if (!hits.length) continue;
+    const a = hits[0], b = hits[hits.length - 1];
+    segments.push([a, b]);
+    length += Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  }
+  return { segments, length };
+}

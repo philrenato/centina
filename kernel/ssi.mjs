@@ -8,10 +8,9 @@
 // Scope: intersectSurfaces finds one intersection curve component —
 // whichever the seed search lands nearest — either a closed interior loop
 // or an open curve running to one surface's own parametric boundary.
-// intersectSurfacesComplete (below) seeds every component it can find; a
-// loop smaller than the seeding grid can still be missed. Both refuse
-// outright at a near-tangent region rather than attempting to resolve
-// degenerate/higher-multiplicity crossings.
+// intersectSurfacesComplete (below) finds every component, from the proving
+// search in ssicells.mjs. Both refuse where the surfaces are tangent along
+// the curve rather than guessing a marching direction there.
 
 import { surfacePoint, surfacePointAndPartials, assertSurface } from './surface.mjs';
 import { surfaceClosure } from './surface.mjs';
@@ -19,6 +18,7 @@ import { closestPointOnSurface } from './surface.mjs';
 import { add, sub, scale, dot, cross, length } from './vec3.mjs';
 import { extractBorderCurves } from './isocurve.mjs';
 import { curveSurfaceIntersections } from './curvesurface.mjs';
+import { searchPieces } from './ssicells.mjs';
 
 // Small dense linear solve (Gauss-Jordan with partial pivoting) — every
 // system this module builds is at most 4x4 (the joint-parameter Newton
@@ -56,13 +56,13 @@ function safeNormalize(v) {
 // every sample exact on srf1 and off srf2 by the full residual, so which
 // surface gets the error depends on argument order. The midpoint splits
 // the disagreement evenly and is order-independent by construction.
-function pairPoint(srf1, u1, v1, srf2, u2, v2) {
+export function pairPoint(srf1, u1, v1, srf2, u2, v2) {
   const a = surfacePoint(srf1, u1, v1);
   const b = surfacePoint(srf2, u2, v2);
   return [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5];
 }
 
-function domainOf(srf) {
+export function domainOf(srf) {
   return {
     uMin: srf.knotsU[0], uMax: srf.knotsU[srf.knotsU.length - 1],
     vMin: srf.knotsV[0], vMax: srf.knotsV[srf.knotsV.length - 1],
@@ -166,7 +166,10 @@ export function seedSurfaceIntersection(srf1, srf2, opts = {}) {
   return { u1, v1, u2, v2, distance: curDist, point: pairPoint(srf1, u1, v1, srf2, u2, v2) };
 }
 
-const TANGENT_SINE_THRESHOLD = 0.05; // |N1 x N2| below this = near-tangent, refuse rather than resolve
+// |N1 x N2| below this has no marching direction to trust. The corrector holds
+// the two surfaces together to ~1e-9, and at a crossing angle a that leaves the
+// point free to slide 1e-9 / sin(a) across the curve: a micrometer here.
+const TANGENT_SINE_THRESHOLD = 1e-3;
 const CLAMP_EPS = 1e-9;
 
 // March step — derived from the geometry, not a constant.
@@ -195,7 +198,9 @@ const SSI_SAMPLES_PER_SPAN = 12;       // minimum samples across the tightest kn
 const SSI_TARGET_TURN_RAD = 5 * Math.PI / 180;
 const SSI_MAX_ARC_FRAC = 80;          // refuse past this multiple of the pair's own size of marched arc
 const SSI_MAX_STEPS = 20000;          // backstop only — the arc budget above is the real stop
-const SSI_CORRECTOR_RETRIES = 8;      // halvings a failed correction is allowed before the march refuses
+const SSI_CORRECTOR_RETRIES = 12;     // halvings a failed or overlong step is allowed
+const SSI_MAX_TURN_COS = Math.cos(15 * Math.PI / 180); // a step whose tangent turned further than this is retaken shorter
+const SSI_MAX_DRIFT = 0.35;           // and so is one whose corrected point moved sideways by more than this fraction of it
 
 // The pair's own size: the diagonal of the combined control-net bounding
 // box. A control net bounds its own surface (the convex-hull property), so
@@ -260,7 +265,7 @@ function clampToBoundary(u, v, d, tolClosedU, tolClosedV) {
   // Returns { u, v, hit } — hit is null, or {which:'u'|'v', edge:'min'|'max'}
   // if this step exits a non-closed direction's domain (a real
   // surface boundary, as opposed to a closed direction's own internal seam,
-  // which is wrapped instead — see wrapParam below).
+  // which is wrapped instead — see wrapInto below).
   let hit = null;
   if (!tolClosedU) {
     if (u < d.uMin - CLAMP_EPS) { u = d.uMin; hit = { which: 'u', edge: 'min' }; }
@@ -273,7 +278,7 @@ function clampToBoundary(u, v, d, tolClosedU, tolClosedV) {
   return { u, v, hit };
 }
 
-function wrapParam(x, min, max) {
+export function wrapInto(x, min, max) {
   const span = max - min;
   if (span <= 0) return x;
   while (x < min) x += span;
@@ -300,11 +305,12 @@ function wrapParam(x, min, max) {
 // off both surfaces). Wrapping inside the loop keeps every evaluation on
 // the surface, so the answer the corrector converges to is the answer the
 // caller keeps.
-function correctorStep(srf1, srf2, u1, v1, u2, v2, Qpred, T, fixed, wrapParams) {
+export function correctorStep(srf1, srf2, u1, v1, u2, v2, Qpred, T, fixed, wrapParams) {
   const idx = { u1: 0, v1: 1, u2: 2, v2: 3 };
   let params = [u1, v1, u2, v2];
   if (wrapParams) wrapParams(params);
   const fixedIdx = fixed ? idx[fixed.which] : -1;
+  let last = Infinity;
   for (let iter = 0; iter < 20; iter++) {
     const [pu1, pv1, pu2, pv2] = params;
     const a = surfacePointAndPartials(srf1, pu1, pv1);
@@ -337,7 +343,10 @@ function correctorStep(srf1, srf2, u1, v1, u2, v2, Qpred, T, fixed, wrapParams) 
       surfacePoint(srf1, params[0], params[1]),
       surfacePoint(srf2, params[2], params[3]),
     ));
-    if (resid < 1e-9) break;
+    // The end of a branch is a corner other faces will meet, so it is taken to
+    // the arithmetic's own floor; a sample along the way is not.
+    if (resid < 1e-9 && (fixedIdx < 0 || !(resid < last * 0.5))) break;
+    last = resid;
   }
   const finalResid = length(sub(
     surfacePoint(srf1, params[0], params[1]),
@@ -374,10 +383,10 @@ function marchDirection(srf1, srf2, seed, sign, opts) {
   // step, so the corrector never converges in extrapolated territory it will
   // then be wrapped out of — see correctorStep's own note.
   const wrapParams = (p) => {
-    if (c1u) p[0] = wrapParam(p[0], d1.uMin, d1.uMax);
-    if (c1v) p[1] = wrapParam(p[1], d1.vMin, d1.vMax);
-    if (c2u) p[2] = wrapParam(p[2], d2.uMin, d2.uMax);
-    if (c2v) p[3] = wrapParam(p[3], d2.vMin, d2.vMax);
+    if (c1u) p[0] = wrapInto(p[0], d1.uMin, d1.uMax);
+    if (c1v) p[1] = wrapInto(p[1], d1.vMin, d1.vMax);
+    if (c2u) p[2] = wrapInto(p[2], d2.uMin, d2.uMax);
+    if (c2v) p[3] = wrapInto(p[3], d2.vMin, d2.vMax);
   };
   // `pairScale`, not `scale` — `scale` is vec3.mjs's own vector helper,
   // imported at the top of this file and used throughout marchDirection.
@@ -395,6 +404,12 @@ function marchDirection(srf1, srf2, seed, sign, opts) {
   const arcBudget = opts.arcBudget ?? pairScale * SSI_MAX_ARC_FRAC;
   const minStepsForClosure = 3;
   let arcUsed = 0;
+  // Points where two branches cross. The marching direction vanishes there, so
+  // a branch heading into one ends on it exactly.
+  const nodes = opts.nodes || [];
+  let startT = null;
+  // The longest step allowed here, after one that ended nowhere; lifted by the next that lands.
+  let shorter = Infinity;
 
   let u1 = seed.u1, v1 = seed.v1, u2 = seed.u2, v2 = seed.v2;
   let prevT = null;
@@ -408,10 +423,23 @@ function marchDirection(srf1, srf2, seed, sign, opts) {
     const b = surfacePointAndPartials(srf2, u2, v2);
     const n1 = safeNormalize(cross(a.su, a.sv));
     const n2 = safeNormalize(cross(b.su, b.sv));
-    if (!n1 || !n2) return { status: 'error', reason: 'surface normal is undefined here (a pole) — SSI refuses rather than guessing a marching direction', samples };
+    if (!n1 || !n2) return { status: 'error', point: samples[samples.length - 1].point.slice(), reason: 'surface normal is undefined here (a pole) — SSI refuses rather than guessing a marching direction', samples };
     const crossN = cross(n1, n2);
+    if (nodes.length) {
+      const here = samples[samples.length - 1].point;
+      const ahead = prevT || (length(crossN) > 0 ? scale(safeNormalize(crossN) || [0, 0, 0], sign) : null);
+      const node = ahead && nodes.find((n) => {
+        const d = sub(n.point, here), l = length(d);
+        const along = dot(d, ahead);
+        return l > 1e-12 && l <= Math.max(stepLen * 1.5, pairScale * 2e-3) && along > 0 && Math.sqrt(Math.max(0, l * l - along * along)) <= l * 0.2;
+      });
+      if (node) {
+        samples.push({ u1: node.u1, v1: node.v1, u2: node.u2, v2: node.v2, point: node.point.slice() });
+        return { status: 'boundary', exitEdge: { surface: 0, which: 'node', edge: 'node' }, samples };
+      }
+    }
     if (length(crossN) < TANGENT_SINE_THRESHOLD) {
-      return { status: 'tangent', reason: 'the two surfaces are nearly tangent here — SSI refuses rather than attempting to resolve a degenerate crossing', samples };
+      return { status: 'tangent', point: samples[samples.length - 1].point.slice(), reason: 'the two surfaces are nearly tangent here — SSI refuses rather than attempting to resolve a degenerate crossing', samples };
     }
     let T = safeNormalize(crossN);
     T = scale(T, sign);
@@ -425,24 +453,36 @@ function marchDirection(srf1, srf2, seed, sign, opts) {
       else if (turn < SSI_TARGET_TURN_RAD * 0.25) stepLen = Math.min(stepMax, stepLen * 1.5);
     }
     prevT = T;
+    if (!startT) startT = T;
     // A failed correction is treated as a step-size problem before it is a
     // refusal. The predictor throws the guess a full step along the tangent;
     // where the curve turns hard, or the joint Jacobian is momentarily
     // ill-conditioned, that guess can land outside Newton's basin, though
     // the component marches cleanly at a shorter step. Halving and retrying
     // costs nothing on a step that converges first try.
-    let corrected = null;
-    let attemptStep = stepLen;
-    let takenStep = stepLen;
+    //
+    // On the adaptive path a converged step is also refused when it turned too
+    // far or landed far to the side of its own prediction: that is what stepping
+    // across onto a neighboring branch looks like.
+    let corrected = null, overlong = null;
+    let attemptStep = Math.min(stepLen, shorter);
+    let takenStep = attemptStep;
     for (let attempt = 0; attempt < SSI_CORRECTOR_RETRIES; attempt++) {
       const Qpred = add(a.point, scale(T, attemptStep));
       const c = correctorStep(srf1, srf2, u1, v1, u2, v2, Qpred, T, null, wrapParams);
-      if (c && c.residual <= 1e-4) { corrected = c; takenStep = attemptStep; break; }
+      if (c && c.residual <= 1e-4) {
+        if (explicitStep || attemptStep <= stepMin) { corrected = c; takenStep = attemptStep; break; }
+        const ca = surfacePointAndPartials(srf1, c.u1, c.v1), cb = surfacePointAndPartials(srf2, c.u2, c.v2);
+        const ct = safeNormalize(cross(safeNormalize(cross(ca.su, ca.sv)) || [0, 0, 0], safeNormalize(cross(cb.su, cb.sv)) || [0, 0, 0]));
+        if ((!ct || Math.abs(dot(ct, T)) >= SSI_MAX_TURN_COS) && length(sub(ca.point, Qpred)) <= attemptStep * SSI_MAX_DRIFT) { corrected = c; takenStep = attemptStep; break; }
+        overlong = { c, step: attemptStep };
+      }
       if (attemptStep <= stepMin) break;
       attemptStep = Math.max(stepMin, attemptStep * 0.5);
     }
+    if (!corrected && overlong) { corrected = overlong.c; takenStep = overlong.step; }
     if (!corrected) {
-      return { status: 'error', reason: 'march correction failed to converge (singular Jacobian or step too large), even after retrying at a shorter step', samples };
+      return { status: 'error', point: samples[samples.length - 1].point.slice(), reason: 'march correction failed to converge (singular Jacobian or step too large), even after retrying at a shorter step', samples };
     }
     // The shortening is per-step, not a ratchet. On the adaptive path the
     // shortened step becomes the new working step and the turn-based rule
@@ -460,34 +500,51 @@ function marchDirection(srf1, srf2, seed, sign, opts) {
 
     let { u1: nu1, v1: nv1, u2: nu2, v2: nv2 } = corrected;
     // Wrap a closed direction's own seam instead of treating it as a boundary.
-    if (c1u) nu1 = wrapParam(nu1, d1.uMin, d1.uMax);
-    if (c1v) nv1 = wrapParam(nv1, d1.vMin, d1.vMax);
-    if (c2u) nu2 = wrapParam(nu2, d2.uMin, d2.uMax);
-    if (c2v) nv2 = wrapParam(nv2, d2.vMin, d2.vMax);
+    if (c1u) nu1 = wrapInto(nu1, d1.uMin, d1.uMax);
+    if (c1v) nv1 = wrapInto(nv1, d1.vMin, d1.vMax);
+    if (c2u) nu2 = wrapInto(nu2, d2.uMin, d2.uMax);
+    if (c2v) nv2 = wrapInto(nv2, d2.vMin, d2.vMax);
 
     const clamp1 = clampToBoundary(nu1, nv1, d1, c1u, c1v);
     const clamp2 = clampToBoundary(nu2, nv2, d2, c2u, c2v);
     if (clamp1.hit || clamp2.hit) {
       // Resolve the exact boundary crossing: fix the offending parameter at
       // its true boundary value and re-solve the other 3 (reduced corrector).
-      const onSrf1 = !!clamp1.hit;
-      const which = onSrf1 ? (clamp1.hit.which === 'u' ? 'u1' : 'v1') : (clamp2.hit.which === 'u' ? 'u2' : 'v2');
-      // Only `which` is passed: the reduced corrector uses it solely to drop
-      // that parameter from the free set, and the parameter's value arrives
-      // inside the guess below (the clamped coordinate is what the guess is
-      // built from).
-      const guess = onSrf1
-        ? { u1: clamp1.u, v1: clamp1.v, u2: nu2, v2: nv2 }
-        : { u1: nu1, v1: nv1, u2: clamp2.u, v2: clamp2.v };
-      const exact = correctorStep(srf1, srf2, guess.u1, guess.v1, guess.u2, guess.v2, null, null, { which }, wrapParams);
-      if (exact && exact.residual < 1e-4) {
-        samples.push({ u1: exact.u1, v1: exact.v1, u2: exact.u2, v2: exact.v2, point: pairPoint(srf1, exact.u1, exact.v1, srf2, exact.u2, exact.v2) });
-      } else {
-        samples.push({ u1: nu1, v1: nv1, u2: nu2, v2: nv2, point: pairPoint(srf1, nu1, nv1, srf2, nu2, nv2) });
+      // One step can pass a boundary of each surface, or two of one. The branch
+      // ends at the first it meets: the crossing that lies inside every other.
+      const last = samples[samples.length - 1], from = [last.u1, last.v1, last.u2, last.v2], to = [nu1, nv1, nu2, nv2];
+      const limits = [[d1.uMin, d1.uMax, c1u], [d1.vMin, d1.vMax, c1v], [d2.uMin, d2.uMax, c2u], [d2.vMin, d2.vMax, c2v]];
+      const passed = limits.map(([lo, hi, closed], k) => (closed ? null : to[k] < lo - CLAMP_EPS ? { k, at: lo, edge: 'min' } : to[k] > hi + CLAMP_EPS ? { k, at: hi, edge: 'max' } : null))
+        .filter(Boolean).map((x) => ({ ...x, t: (x.at - from[x.k]) / (to[x.k] - from[x.k]) })).sort((x, y) => x.t - y.t);
+      let end = null;
+      for (const x of passed) {
+        const guess = to.slice();
+        if (passed.length > 1) for (let k = 0; k < 4; k++) if (!limits[k][2]) guess[k] = from[k] + (to[k] - from[k]) * Math.max(0, Math.min(1, x.t));
+        guess[x.k] = x.at;
+        let exact = correctorStep(srf1, srf2, ...guess, null, null, { which: ['u1', 'v1', 'u2', 'v2'][x.k] }, wrapParams);
+        if (!exact || !(exact.residual < 1e-4)) exact = poleOn(srf1, srf2, guess, x.k, from);
+        if (!exact || !(exact.residual < 1e-4)) continue;
+        const q = [exact.u1, exact.v1, exact.u2, exact.v2];
+        const out = limits.reduce((m, [lo, hi, closed], k) => (closed ? m : Math.max(m, (lo - q[k]) / (hi - lo), (q[k] - hi) / (hi - lo))), 0);
+        if (!end || out < end.out) end = { out, exact, x };
+        if (out <= 1e-9) break;
       }
-      return { status: 'boundary', exitEdge: onSrf1 ? { surface: 1, ...clamp1.hit } : { surface: 2, ...clamp2.hit }, samples };
+      // No border is met where this step left: beside a pole a step can come out
+      // past the end of the parameter with the branch still running. A shorter one
+      // stays inside.
+      if (!end) {
+        if (takenStep <= stepMin) return { status: 'error', point: last.point.slice(), reason: 'the curve runs too close to a pole to follow', samples };
+        shorter = Math.max(stepMin, takenStep * 0.5);
+        continue;
+      }
+      const hit = end.x, onSrf1 = hit.k < 2, at = end.exact;
+      // Within rounding of a second boundary it is on that one too.
+      ['u1', 'v1', 'u2', 'v2'].forEach((name, k) => { const [lo, hi, closed] = limits[k]; if (!closed) at[name] = Math.max(lo, Math.min(hi, at[name])); });
+      samples.push({ u1: at.u1, v1: at.v1, u2: at.u2, v2: at.v2, point: pairPoint(srf1, at.u1, at.v1, srf2, at.u2, at.v2) });
+      return { status: 'boundary', exitEdge: { surface: onSrf1 ? 1 : 2, which: hit.k % 2 ? 'v' : 'u', edge: hit.edge }, samples };
     }
 
+    shorter = Infinity;
     u1 = nu1; v1 = nv1; u2 = nu2; v2 = nv2;
     arcUsed += stepLen;
     const prevPt = samples[samples.length - 1].point;
@@ -506,12 +563,27 @@ function marchDirection(srf1, srf2, seed, sign, opts) {
     // comes within its own chord sagitta of it regardless of where the
     // samples fall. It closes no later than a sample-distance test would
     // (segment distance <= endpoint distance, always).
-    if (step >= minStepsForClosure && distPointToSegment(seed.point, prevPt, pt) < closureTol) {
+    // The same direction of travel is required as well, so passing close to the
+    // seed on a neighboring branch is not a return to it.
+    if (step >= minStepsForClosure && distPointToSegment(seed.point, prevPt, pt) < closureTol && dot(T, startT) > 0) {
       samples[samples.length - 1] = { ...samples[0] }; // snap to the exact seed for a bit-exact closed loop
       return { status: 'closed', samples };
     }
   }
   return { status: 'error', reason: `did not close or reach a boundary within ${maxSteps} march steps — refusing rather than guessing this is done`, samples };
+}
+
+// A border that is one point (a pole) leaves its other parameter nothing to solve
+// for. The branch ends there when the other surface passes through that point.
+function poleOn(srf1, srf2, guess, k, from) {
+  const mine = k < 2 ? srf1 : srf2, other = k < 2 ? srf2 : srf1, d = domainOf(mine), o = k < 2 ? 0 : 2;
+  const at = (t) => (k % 2 ? surfacePoint(mine, d.uMin + (d.uMax - d.uMin) * t, guess[k]) : surfacePoint(mine, guess[k], d.vMin + (d.vMax - d.vMin) * t));
+  const P = at(0);
+  if ([0.2, 0.45, 0.7].some((t) => length(sub(at(t), P)) > 1e-9)) return null;
+  const c = closestPointOnSurface(other, P);
+  const uv = guess.slice();
+  uv[k ^ 1] = from[k ^ 1]; uv[2 - o] = c.u; uv[3 - o] = c.v;
+  return { u1: uv[0], v1: uv[1], u2: uv[2], v2: uv[3], residual: c.distance };
 }
 
 // Single-component entry point. Returns:
@@ -546,28 +618,17 @@ export function intersectSurfaces(srf1, srf2, opts = {}) {
 //
 // `intersectSurfaces` above seeds from a coarse grid over srf1 and keeps
 // whichever point is globally closest, so it finds one component and reports
-// success. A boolean needs every component: a missed one produces a solid
-// that fails later as an unclosed shell, with nothing at the failure
-// site pointing back at the curve that was never found.
+// success. A boolean needs every component: two faces that both miss the same
+// loop still sew into a closed shell, so nothing downstream sees the mistake.
 //
-// Sederberg & Meyers 1988 splits completeness in two. Every branch that
-// reaches a patch boundary is found by intersecting the four boundary curves
-// against the opposing surface (curvesurface.mjs) — that half is exhaustive
-// by construction, because a branch reaching a boundary must cross one of
-// those curves. A branch that reaches no boundary is a closed interior loop,
-// and only a normal-cone argument can prove none exists.
-//
-// Built here: the first half, plus a best effort at the second. Boundary
-// seeding is complete for boundary-reaching branches. Interior loops are
-// sought by keeping every local minimum of the coarse grid rather than only
-// the global best — enough to find loops the grid resolves, but not a
-// proof. A loop smaller than the grid spacing can still be missed, and the
-// returned `loopSearchProven: false` says so. Known limitation: the
-// normal-cone test and its subdivision, which would make that flag true,
-// are not implemented.
+// The seeds come from `searchPieces` (ssicells.mjs), which settles every pair
+// of Bezier pieces and returns a point of every stretch of intersection it
+// meets. `loopSearchProven` is true when that search settled every pair and
+// every stretch it met was marched. Where the surfaces touch without crossing,
+// `contacts` says where and how. When the search could not finish, the face
+// borders and a coarse grid are searched as well and the flag stays false.
 
 const SSI_SEED_LOCAL_MIN_FRAC = 0.02; // a grid sample counts as a candidate when its closest approach is under this fraction of the pair's own size
-const SSI_COMPONENT_DEDUPE = 0.03;    // normalized joint-parameter distance below which a seed lies on a known component
 
 function wrapDelta(d, span, closed) {
   if (!closed || !(span > 0)) return d;
@@ -590,36 +651,6 @@ function jointDelta(a, b, d1, d2, c1, c2) {
     wrapDelta(a.u2 - b.u2, su2, c2.closedU) / (su2 || 1),
     wrapDelta(a.v2 - b.v2, sv2, c2.closedV) / (sv2 || 1),
   ];
-}
-
-// How far a seed sits from a marched component, measured against the
-// component's polyline rather than its sample points.
-//
-// Comparing to points alone makes the answer depend on marching density: a
-// seed landing midway between two samples reads as far away because
-// the step was long, and the same curve is then marched twice (once from a
-// boundary seed, once from an interior one). Distance to the segment is
-// spacing-independent, so the tolerance can stay tight.
-function jointDistanceToComponent(seed, comp, d1, d2, c1, c2) {
-  let best = Infinity;
-  const deltas = comp.samples.map((smp) => jointDelta(seed, smp, d1, d2, c1, c2));
-  for (let i = 0; i < deltas.length; i++) {
-    const a = deltas[i];
-    const da = Math.hypot(a[0], a[1], a[2], a[3]);
-    if (da < best) best = da;
-    const b = deltas[i + 1];
-    if (!b) continue;
-    // Distance from the origin (the seed) to the segment a..b.
-    let num = 0, den = 0;
-    for (let k = 0; k < 4; k++) { const e = b[k] - a[k]; num += -a[k] * e; den += e * e; }
-    if (den <= 1e-30) continue;
-    const t = Math.max(0, Math.min(1, num / den));
-    let d2sum = 0;
-    for (let k = 0; k < 4; k++) { const x = a[k] + (b[k] - a[k]) * t; d2sum += x * x; }
-    const d = Math.sqrt(d2sum);
-    if (d < best) best = d;
-  }
-  return best;
 }
 
 // A border curve's own parameter is one of its surface's parameters:
@@ -701,18 +732,64 @@ export function collectSeeds(srf1, srf2, opts = {}) {
   return seeds;
 }
 
+// The sine of the angle the two surfaces meet at, at one joint point.
+function crossingSine(srf1, srf2, s) {
+  const a = surfacePointAndPartials(srf1, s.u1, s.v1), b = surfacePointAndPartials(srf2, s.u2, s.v2);
+  const n1 = cross(a.su, a.sv), n2 = cross(b.su, b.sv), l = length(n1) * length(n2);
+  return l > 0 ? length(cross(n1, n2)) / l : 1;
+}
+
+// Whether a found point lies on a component already marched. The nearest
+// chord's own parameters, corrected onto the curve at the found point's place
+// along it, either reproduce the point or belong to another branch; nearness
+// alone cannot tell two branches apart where they run close together.
+function onMarchedComponent(srf1, srf2, seed, comp, pairScale, d1, d2, c1, c2, wrapParams) {
+  const S = comp.samples;
+  for (let i = 1; i < S.length; i++) {
+    const a = S[i - 1], b = S[i];
+    const e = sub(b.point, a.point), l2 = dot(e, e);
+    if (!(l2 > 0)) continue;
+    const t = Math.max(0, Math.min(1, dot(sub(seed.point, a.point), e) / l2));
+    const off = length(sub(seed.point, add(a.point, scale(e, t))));
+    const l = Math.sqrt(l2);
+    if (off > l * 0.1 + pairScale * 1e-7) continue;
+    const d = jointDelta(b, a, d1, d2, c1, c2);
+    const guess = [
+      a.u1 + d[0] * (d1.uMax - d1.uMin) * t, a.v1 + d[1] * (d1.vMax - d1.vMin) * t,
+      a.u2 + d[2] * (d2.uMax - d2.uMin) * t, a.v2 + d[3] * (d2.vMax - d2.vMin) * t,
+    ];
+    if (off <= pairScale * 1e-9) return true;
+    const y = correctorStep(srf1, srf2, guess[0], guess[1], guess[2], guess[3], seed.point, scale(e, 1 / l), null, wrapParams);
+    if (y && length(sub(pairPoint(srf1, y.u1, y.v1, srf2, y.u2, y.v2), seed.point)) <= pairScale * 1e-6) return true;
+  }
+  return false;
+}
+
 // Returns:
 //   { ok:true, components:[{ closed, samples, startEdge?, endEdge?, origin }],
-//     loopSearchProven:false, refusals:[...] }
-//   { ok:false, reason }   — nothing found at all
+//     loopSearchProven, contacts, refusals:[{ origin, reason, point }] }
+//   { ok:false, reason, loopSearchProven, contacts, closestApproach }
+//     — nothing found at all
+// `opts.closestApproach: false` skips measuring how near two surfaces that do
+// not meet came, which costs more than finding out that they do not.
 export function intersectSurfacesComplete(srf1, srf2, opts = {}) {
   const d1 = domainOf(srf1), d2 = domainOf(srf2);
   const c1 = surfaceClosure(srf1), c2 = surfaceClosure(srf2);
   const pairScale = ssiPairScale(srf1, srf2);
-  const marchOpts = { ...opts, pairScale };
   const seedTolerance = opts.seedTolerance ?? 1e-4;
+  const wrapParams = (p) => {
+    if (c1.closedU) p[0] = wrapInto(p[0], d1.uMin, d1.uMax);
+    if (c1.closedV) p[1] = wrapInto(p[1], d1.vMin, d1.vMax);
+    if (c2.closedU) p[2] = wrapInto(p[2], d2.uMin, d2.uMax);
+    if (c2.closedV) p[3] = wrapInto(p[3], d2.vMin, d2.vMax);
+  };
 
-  const raw = collectSeeds(srf1, srf2, { ...opts, pairScale });
+  const raw = [];
+  const search = searchPieces(srf1, srf2, (p) => { raw.push({ ...p, origin: 'piece pair' }); }, { scale: pairScale, budget: opts.searchBudget });
+  const marchOpts = { ...opts, pairScale, nodes: search.contacts.filter((c) => c.kind === 'crossing') };
+  const touching = search.contacts.some((c) => c.kind !== 'crossing');
+  const borders = !search.proven && !search.overlap ? collectSeeds(srf1, srf2, { ...opts, pairScale }) : [];
+  raw.push(...borders);
   const components = [];
   const refusals = [];
 
@@ -728,40 +805,44 @@ export function intersectSurfacesComplete(srf1, srf2, opts = {}) {
       if (seed.distance < closestRejected) closestRejected = seed.distance;
       continue;
     }
-    // Already on a component we have marched? Compare against every sample of
-    // every known component, not just their seeds — a boundary seed and an
-    // interior seed on the same curve are far apart along it.
-    let covered = false;
-    for (const comp of components) {
-      if (jointDistanceToComponent(seed, comp, d1, d2, c1, c2) < SSI_COMPONENT_DEDUPE) { covered = true; break; }
-    }
-    if (covered) continue;
+    if (components.some((comp) => onMarchedComponent(srf1, srf2, seed, comp, pairScale, d1, d2, c1, c2, wrapParams))) continue;
+    if (marchOpts.nodes.some((n) => length(sub(n.point, seed.point)) < pairScale * 3e-3)) continue;
 
+    // Where the surfaces touch along a curve they share a tangent plane and no
+    // direction to march: that place is a contact, not a crossing missed.
+    if (touching && crossingSine(srf1, srf2, seed) < TANGENT_SINE_THRESHOLD) {
+      search.contacts.push({ kind: 'curve', point: seed.point, gap: 0, u1: seed.u1, v1: seed.v1, u2: seed.u2, v2: seed.v2 });
+      continue;
+    }
+
+    const refuse = (m) => refusals.push({ origin: cand.origin, reason: m.reason, point: m.point ?? seed.point });
     const forward = marchDirection(srf1, srf2, seed, +1, marchOpts);
     if (forward.status === 'closed') { components.push({ closed: true, samples: forward.samples, origin: cand.origin }); continue; }
-    if (forward.status === 'error' || forward.status === 'tangent') { refusals.push({ origin: cand.origin, reason: forward.reason }); continue; }
+    if (forward.status === 'error' || forward.status === 'tangent') { refuse(forward); continue; }
     const backward = marchDirection(srf1, srf2, seed, -1, marchOpts);
     if (backward.status === 'closed') { components.push({ closed: true, samples: backward.samples, origin: cand.origin }); continue; }
-    if (backward.status === 'error' || backward.status === 'tangent') { refusals.push({ origin: cand.origin, reason: backward.reason }); continue; }
+    if (backward.status === 'error' || backward.status === 'tangent') { refuse(backward); continue; }
     const samples = [...backward.samples.slice(1).reverse(), ...forward.samples];
     components.push({ closed: false, samples, startEdge: backward.exitEdge, endEdge: forward.exitEdge, origin: cand.origin });
   }
 
+  const proven = search.proven && !refusals.length;
+  const told = { loopSearchProven: proven, contacts: search.contacts, overlap: search.overlap, unresolved: search.unresolved };
   if (!components.length) {
-    // Three different failures, reported apart because each calls for a
-    // different next step: seeds were found and marching failed; seeds were
-    // found and all were too far apart (say how far); or no candidate was
-    // generated at all, which is not a near miss.
-    // A refined seed beats a sampled grid cell where both exist, since it has
-    // been driven to a true local minimum; the grid value is the fallback for
-    // the case that produced no candidate at all, which has no refined seed
-    // to offer.
-    const approach = Number.isFinite(closestRejected) ? closestRejected : raw.closestApproachFound;
-    if (refusals.length) return { ok: false, reason: `every intersection seed found was refused — ${refusals[0].reason}`, closestApproach: approach ?? null, seedTolerance };
-    if (approach != null) {
-      return { ok: false, reason: `no intersection found — the closest approach found between the two surfaces is ${approach.toFixed(6)}, above tolerance ${seedTolerance}`, closestApproach: approach, seedTolerance };
+    if (refusals.length) return { ok: false, reason: `every intersection seed found was refused — ${refusals[0].reason}`, refusals, closestApproach: Number.isFinite(closestRejected) ? closestRejected : null, seedTolerance, ...told };
+    if (search.overlap) return { ok: false, reason: 'the two surfaces share area rather than crossing', closestApproach: 0, seedTolerance, refusals, ...told };
+    if (search.contacts.length) {
+      return { ok: false, reason: 'no intersection found — the two surfaces touch without crossing', closestApproach: Math.abs(search.contacts[0].gap), seedTolerance, refusals, ...told };
     }
-    return { ok: false, reason: 'no intersection found between these two surfaces — no seed candidate formed anywhere', closestApproach: null, seedTolerance };
+    // Both endpoints of a sampled approach lie on their surfaces, so it is a
+    // distance the pair achieves; the true minimum can only be smaller, which
+    // is why every message built from it says "found".
+    let approach = Number.isFinite(closestRejected) ? closestRejected : borders.closestApproachFound ?? null;
+    if (approach == null && opts.closestApproach !== false) approach = collectSeeds(srf1, srf2, { ...opts, pairScale }).closestApproachFound;
+    if (approach != null) {
+      return { ok: false, reason: `no intersection found — the closest approach found between the two surfaces is ${approach.toFixed(6)}, above tolerance ${seedTolerance}`, closestApproach: approach, seedTolerance, refusals, ...told };
+    }
+    return { ok: false, reason: 'no intersection found between these two surfaces', closestApproach: null, seedTolerance, refusals, ...told };
   }
-  return { ok: true, components, refusals, loopSearchProven: false };
+  return { ok: true, components, refusals, ...told };
 }

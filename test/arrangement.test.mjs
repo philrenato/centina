@@ -193,3 +193,11 @@ test('mergeFaces: merging the annulus with its own disk reconstructs the full ou
   assert.equal(merged[0].holes.length, 0, 'merging the annulus with its own disk must fill the hole completely');
   assert.ok(Math.abs(Math.abs(signedArea2D(merged[0].outer)) - 400) < 1e-6, 'the merged region is exactly the full outer square, area 400');
 });
+
+test('a step of no length divides nothing it is not on', () => {
+  const square = [[0, 0], [1, 0], [1, 1], [0.4, 1], [0.4, 1 + 1e-17], [0, 1], [0, 0]];
+  const arr = buildPlanarArrangement([square, [[0, 0.2], [1, 0.7]]], { weldTolerance: 1e-9 });
+  assert.equal(arr.faces.length, 2);
+  const at = arr.faces.flatMap((f) => f.outer).filter((p) => p[0] > 1e-6 && p[0] < 1 - 1e-6 && p[1] < 0.99);
+  assert.deepEqual(at, []);
+});

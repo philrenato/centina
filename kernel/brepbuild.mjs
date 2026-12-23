@@ -62,7 +62,7 @@ const DEFAULT_WELD_TOL = 1e-6;
 
 // Welding
 // Coincident corners become one vertex. A plain spatial hash on the
-// tolerance grid, probing the 27 neighboring cells so a pair straddling
+// tolerance grid, probing every cell the tolerance reaches so a pair straddling
 // a cell boundary still welds — the same technique kernel/flatten.mjs's
 // own weld uses, restated here rather than imported because that
 // one welds a triangulation's own index arrays, not free point lists.
@@ -70,11 +70,15 @@ export function weldPoints(pointLists, tol = DEFAULT_WELD_TOL) {
   const cell = Math.max(tol, 1e-12) * 2;
   const buckets = new Map();
   const points = [];
-  const key = (i, j, k) => `${i},${j},${k}`;
+  // Two cells may share a number: a point is matched by its coordinates, so a
+  // shared bucket only holds a few more to compare.
+  const key = (i, j, k) => Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ Math.imul(k, 83492791);
   const indexOf = (p) => {
     const ci = Math.floor(p[0] / cell), cj = Math.floor(p[1] / cell), ck = Math.floor(p[2] / cell);
-    for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) {
-      const bucket = buckets.get(key(ci + a, cj + b, ck + c));
+    const reach = tol * (1 + 1e-9); // a pair exactly the tolerance apart is still in reach after rounding
+    const a1 = Math.floor((p[0] + reach) / cell), b0 = Math.floor((p[1] - reach) / cell), b1 = Math.floor((p[1] + reach) / cell), c0 = Math.floor((p[2] - reach) / cell), c1 = Math.floor((p[2] + reach) / cell);
+    for (let a = Math.floor((p[0] - reach) / cell); a <= a1; a++) for (let b = b0; b <= b1; b++) for (let c = c0; c <= c1; c++) {
+      const bucket = buckets.get(key(a, b, c));
       if (!bucket) continue;
       for (const idx of bucket) {
         const q = points[idx];
@@ -293,9 +297,9 @@ function pointInsideShell(point, loops, faceIdx, points, tol) {
  * uncertain }` — `shellKinds[c]` is 'outer' | 'void' | null, the null
  * meaning containment could not be decided for that shell, in which case
  * its winding is left exactly as it arrived rather than flipped on a
- * guess. `uncertain` counts those.
+ * guess. `uncertain` counts those. `keep` names the shells and turns none.
  */
-export function orientShellsOutward(loops, components, componentCount, points, tol = DEFAULT_WELD_TOL) {
+export function orientShellsOutward(loops, components, componentCount, points, tol = DEFAULT_WELD_TOL, keep = false) {
   const faceIdx = Array.from({ length: componentCount }, () => []);
   for (let f = 0; f < components.length; f++) faceIdx[components[f]].push(f);
 
@@ -323,7 +327,7 @@ export function orientShellsOutward(loops, components, componentCount, points, t
     const vol = shellSignedVolume(loops, faceIdx[c], points);
     const wantsPositive = !isVoid;
     if (Math.abs(vol) < 1e-15) { shellKinds[c] = null; uncertain++; continue; }
-    if ((vol > 0) !== wantsPositive) {
+    if (!keep && (vol > 0) !== wantsPositive) {
       for (const f of faceIdx[c]) loops[f].reverse();
       flippedShells++;
     }
@@ -380,6 +384,8 @@ export function boundaryLoops(loops) {
 // (see its Entities section) so that module's `validateBrep`,
 // `eulerCharacteristic` and `brepFingerprint` all apply unchanged. This
 // module does not validate its own output; that check stays independent.
+// `opts.wound` says the loops already run counterclockwise seen from outside, so
+// none is turned: a disagreement is then a failure, not something to repair.
 export function buildBrepSolid(faceLoops, opts = {}) {
   const tol = opts.tolerance ?? DEFAULT_WELD_TOL;
   const welded = weldPoints(faceLoops, tol);
@@ -437,6 +443,9 @@ export function buildBrepSolid(faceLoops, opts = {}) {
   const oriented = orientLoops(cleanLoops);
   stats.flippedFaces = oriented.flipped;
   stats.shellCount = oriented.componentCount;
+  // Loops the caller already wound must agree with their neighbors as they came:
+  // one that had to be turned is a face on the wrong side.
+  if (opts.wound && oriented.flipped) return report(false, 'winding', { points: welded.points, stats });
   if (!oriented.ok) {
     return report(false, oriented.reason, { points: welded.points, stats });
   }
@@ -448,7 +457,7 @@ export function buildBrepSolid(faceLoops, opts = {}) {
 
   // Every shell is closed by this point, which is what makes the
   // containment test below meaningful — an open shell has no inside.
-  const shellOrient = orientShellsOutward(loops, oriented.components, oriented.componentCount, welded.points, tol);
+  const shellOrient = orientShellsOutward(loops, oriented.components, oriented.componentCount, welded.points, tol, !!opts.wound);
   stats.flippedShells = shellOrient.flippedShells;
   stats.shellOrientationUncertain = shellOrient.uncertain;
 
@@ -537,6 +546,8 @@ export function brepVerdict(res) {
       return `DEGENERATE — face ${res.faceIndex} visits the same corner twice`;
     case 'degenerate-face':
       return `DEGENERATE — ${res.degenerateFaces.length} face${res.degenerateFaces.length === 1 ? '' : 's'} collapsed to fewer than 3 distinct corners`;
+    case 'winding':
+      return 'INSIDE OUT IN PART — neighboring faces look opposite ways, so this is not a solid';
     case 'no-faces':
       return 'NO FACES — nothing to build a topology from';
     default:
