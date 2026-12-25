@@ -148,7 +148,24 @@ function reverseCurveInPlace(crv) {
   return { degree, knots: newKnots, ctrlPts: ctrlPts.slice().reverse().map((cp) => cp.slice()) };
 }
 
-// opts: { tolerance, vertexTolerance }
+// Each edge a sew welded across more than its tolerance carries the distance,
+// as `tolerance` and as `deviation`, the figure the file writers give the edge.
+function noteEdgeGaps(edges, { over, at }) {
+  for (const e of edges) {
+    if (!e) continue;
+    const on = (t) => curvePoint(e.curve, t);
+    const lo = [0, 1, 2].map((k) => Math.min(...e.curve.ctrlPts.map((q) => q[k]))), hi = [0, 1, 2].map((k) => Math.max(...e.curve.ctrlPts.map((q) => q[k])));
+    let worst = 0;
+    for (const { p, gap } of at) {
+      const near = gap + Math.max(e.deviation || 0, over);
+      if (gap <= worst || [0, 1, 2].some((k) => p[k] < lo[k] - near || p[k] > hi[k] + near)) continue;
+      if (gapBetween(on(nearestParam(e.curve, on, p, 64)), p) <= near) worst = gap;
+    }
+    if (worst) { e.tolerance = worst; e.deviation = Math.max(e.deviation || 0, worst); }
+  }
+}
+
+// opts: { tolerance, vertexTolerance, gaps }
 // Returns { ok, surfaces, edges, faces, stats } or { ok: false, reason }.
 //
 //   surfaces  [srf, ...]                       — plain NURBS surfaces, one per face
@@ -159,6 +176,15 @@ function reverseCurveInPlace(crv) {
 // There is not one object reference in the result, by construction, so it
 // can be stored.
 export function solidToBrepRecord(solid, opts = {}) {
+  const record = solidRecordAt(solid, opts);
+  const widest = (opts.gaps?.at || []).reduce((w, g) => Math.max(w, 1.1 * g.gap), 0);
+  if (record.ok || !widest) return record;
+  // A trim on an edge sewn across a gap may lie that far off its surface.
+  const loose = solidRecordAt(solid, opts, widest);
+  return loose.ok ? loose : record;
+}
+
+function solidRecordAt(solid, opts, reach) {
   const tolerance = opts.tolerance ?? 1e-3;
   // Every field the merge reads is checked, including `vertices`, which
   // `fitSolidEdgeCurves` reads. A refusal is a return value in this kernel; a
@@ -176,7 +202,7 @@ export function solidToBrepRecord(solid, opts = {}) {
   if (!fitted || !Array.isArray(fitted.edges)) {
     return { ok: false, reason: `the solid's edges could not be merged: ${fitted && fitted.reason}` };
   }
-  const loops = fitFaceLoops(solid, fitted, { tolerance });
+  const loops = fitFaceLoops(solid, fitted, { tolerance, projectTolerance: Math.max(tolerance, reach ?? 0) });
   if (!loops || !Array.isArray(loops.faces)) {
     return { ok: false, reason: `the face loops could not be built: ${loops && loops.reason}` };
   }
@@ -417,6 +443,7 @@ export function solidToBrepRecord(solid, opts = {}) {
     };
   }
 
+  if (opts.gaps?.at.length) noteEdgeGaps(edges, opts.gaps);
   return {
     ok: true,
     surfaces,
@@ -451,6 +478,9 @@ export function solidToBrepRecord(solid, opts = {}) {
 export function transformBrepRecord(record, applyToPoint) {
   if (!record || !record.ok) return record;
   const cp = (p) => { const q = applyToPoint([p[0], p[1], p[2]]); return p.length > 3 ? [q[0], q[1], q[2], p[3]] : [q[0], q[1], q[2]]; };
+  // A gap an edge was sewn across grows with the solid.
+  const o = applyToPoint([0, 0, 0]);
+  const stretch = Math.max(...[[1, 0, 0], [0, 1, 0], [0, 0, 1]].map((axis) => gapBetween(applyToPoint(axis), o)));
   return {
     ...record,
     surfaces: record.surfaces.map((s) => ({
@@ -460,6 +490,7 @@ export function transformBrepRecord(record, applyToPoint) {
     })),
     edges: record.edges.map((e) => (e ? {
       ...e,
+      ...(e.tolerance ? { tolerance: e.tolerance * stretch, deviation: e.deviation * stretch } : {}),
       curve: { degree: e.curve.degree, knots: [...e.curve.knots], ctrlPts: e.curve.ctrlPts.map(cp) },
       start: applyToPoint(e.start),
       end: applyToPoint(e.end),
@@ -467,6 +498,7 @@ export function transformBrepRecord(record, applyToPoint) {
     ...(record.vertices ? { vertices: record.vertices.map(applyToPoint) } : {}),
     faces: record.faces.map((f) => ({
       ...(f.lump !== undefined ? { lump: f.lump } : {}),
+      ...(f.color !== undefined ? { color: f.color } : {}),
       surfaceIndex: f.surfaceIndex,
       loops: f.loops.map((l) => ({
         loopType: l.loopType,
@@ -645,7 +677,8 @@ export function mergeRecordFacesBySource(record, faceSource, opts = {}) {
     let res;
     try { res = mergeFaceGroup(record, idx, vertexTolerance); } catch (err) { res = { reason: `the join failed: ${(err && err.message) || err}` }; }
     if (!res.face) { kept.push({ source, pieces: idx.length, reason: res.reason }); continue; }
-    replaced.set(idx[0], res.face);
+    const { color } = record.faces[idx[0]];
+    replaced.set(idx[0], color === undefined ? res.face : { ...res.face, color });
     for (const i of idx.slice(1)) replaced.set(i, null);
     merged++;
   }
@@ -668,6 +701,7 @@ export function mergeRecordFacesBySource(record, faceSource, opts = {}) {
     }
   }
   const faces = faces0.map((f) => ({
+    ...(f.color !== undefined ? { color: f.color } : {}),
     surfaceIndex: srfMap.get(f.surfaceIndex),
     loops: f.loops.map((l) => ({ loopType: l.loopType, trims: l.trims.map((t) => (t.singular ? t : { ...t, edgeIndex: edgeMap.get(t.edgeIndex) })) })),
   }));
@@ -1115,6 +1149,7 @@ export function mergeRecordEdgeRuns(record, opts = {}) {
       end: [cps[cps.length - 1][0], cps[cps.length - 1][1], cps[cps.length - 1][2]],
       closed,
       deviation: deviation || null,
+      ...(run.some((x) => edges[x.ei].tolerance) ? { tolerance: Math.max(...run.map((x) => edges[x.ei].tolerance || 0)) } : {}),
       ...(named ? { vertices: [startV, endV] } : {}),
     };
     for (const r of run.slice(1)) newEdges[r.ei] = undefined;
@@ -1526,7 +1561,7 @@ export function splitRecordLumps(record) {
     const eid = (i) => { if (!e.has(i)) { e.set(i, edges.length); const x = record.edges[i]; edges.push(record.vertices ? { ...x, vertices: x.vertices.map(vid) } : x); } return e.get(i); };
     const faces = record.faces.filter((f) => (f.lump ?? 0) === k).map((f) => {
       surfaces.push(record.surfaces[f.surfaceIndex]);
-      return { surfaceIndex: surfaces.length - 1, loops: f.loops.map((l) => ({ ...l, trims: l.trims.map((t) => (t.singular ? (record.vertices ? { ...t, vertex: vid(t.vertex) } : t) : { ...t, edgeIndex: eid(t.edgeIndex) })) })) };
+      return { ...(f.color !== undefined ? { color: f.color } : {}), surfaceIndex: surfaces.length - 1, loops: f.loops.map((l) => ({ ...l, trims: l.trims.map((t) => (t.singular ? (record.vertices ? { ...t, vertex: vid(t.vertex) } : t) : { ...t, edgeIndex: eid(t.edgeIndex) })) })) };
     });
     return { ok: true, surfaces, edges, faces, ...(record.vertices ? { vertices } : {}), stats: { ...(record.stats || {}), faces: faces.length, edges: edges.length } };
   });
@@ -1761,6 +1796,7 @@ function cutFaceAtCrease(record, { fi, srf, dir, axis, k }, tol) {
     for (const o of outers) {
       made.push({
         ...(face.lump !== undefined ? { lump: face.lump } : {}),
+        ...(face.color !== undefined ? { color: face.color } : {}),
         surfaceIndex,
         loops: [{ loopType: 'outer', trims: o.outer.trims }, ...o.holes.map((h) => ({ loopType: 'inner', trims: h.trims }))],
       });

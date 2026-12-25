@@ -16,13 +16,13 @@
 // A face is a point loop, and a triangle is a 3-point loop, so the same
 // function measures a tessellated triangle soup and a B-rep's own face
 // boundaries with no second code path. Every integral below is accumulated as
-// a signed sum of tetrahedra fanned from the origin, which makes that
-// unification exact:
+// a signed sum of tetrahedra fanned from the shell's first point, which makes
+// that unification exact:
 //
-//   - The origin needs no relationship to the solid. A tetrahedron behind the
-//     origin contributes a negative volume and the far face's own positive
-//     contribution cancels it, so the total is the enclosed volume wherever
-//     the solid sits. No centering pass, no bounding-box trick.
+//   - The reference point needs no relationship to the solid. A tetrahedron
+//     behind it contributes a negative volume and the far face's own positive
+//     contribution cancels it. It is taken on the shell so that the terms stay
+//     the size of the solid; results are reported in world coordinates.
 //   - A fan is exact for a planar loop even when it is not convex. A fan
 //     triangle that escapes the polygon is traversed the other way round by
 //     its neighbors and cancels — the 3D generalization of the shoelace
@@ -98,6 +98,9 @@ export function massProperties(loops) {
   // Second-moment accumulator, the integral of x_i x_j over the solid.
   const M = [0, 0, 0, 0, 0, 0, 0, 0, 0];
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  // Every sum is taken about the shell's first point: about a far origin the
+  // tetrahedra are many orders larger than the solid, and their sum is rounding.
+  let o = null;
 
   for (let li = 0; li < loops.length; li++) {
     const loop = loops[li];
@@ -111,13 +114,15 @@ export function massProperties(loops) {
         if (loop[i][k] > hi[k]) hi[k] = loop[i][k];
       }
     }
+    o ??= loop[0].slice(0, 3);
+    const local = loop.map((p) => [p[0] - o[0], p[1] - o[1], p[2] - o[2]]);
 
     // Area vector of the loop: half the sum of consecutive cross products.
     // Its magnitude is the planar polygon's area, with no convexity
     // assumption and no need to know the plane in advance.
     const av = [0, 0, 0];
-    for (let i = 0; i < loop.length; i++) {
-      const p = loop[i], q = loop[(i + 1) % loop.length];
+    for (let i = 0; i < local.length; i++) {
+      const p = local[i], q = local[(i + 1) % local.length];
       const c = cross(p, q);
       av[0] += c[0] / 2; av[1] += c[1] / 2; av[2] += c[2] / 2;
     }
@@ -125,10 +130,10 @@ export function massProperties(loops) {
     areaVector[0] += av[0]; areaVector[1] += av[1]; areaVector[2] += av[2];
 
     // Fan the loop from its own first point, then each fan triangle with the
-    // origin makes a signed tetrahedron.
-    const a = loop[0];
-    for (let i = 1; i + 1 < loop.length; i++) {
-      const b = loop[i], c = loop[i + 1];
+    // reference point makes a signed tetrahedron.
+    const a = local[0];
+    for (let i = 1; i + 1 < local.length; i++) {
+      const b = local[i], c = local[i + 1];
       const det = dot(a, cross(b, c));       // 6 * signed tetrahedron volume
       const v = det / 6;
       volume += v;
@@ -152,26 +157,30 @@ export function massProperties(loops) {
   }
 
   const degenerate = Math.abs(volume) < 1e-15;
-  const centroid = degenerate ? null : [cWeighted[0] / volume, cWeighted[1] / volume, cWeighted[2] / volume];
+  const mid = degenerate ? null : [cWeighted[0] / volume, cWeighted[1] / volume, cWeighted[2] / volume];
+  const centroid = mid && [mid[0] + o[0], mid[1] + o[1], mid[2] + o[2]];
+  // Second moments moved from the reference point to the world origin.
+  const W = M.map((m, i) => {
+    const r = Math.floor(i / 3), q = i % 3;
+    return m + o[r] * cWeighted[q] + cWeighted[r] * o[q] + volume * o[r] * o[q];
+  });
 
   // Inertia from the second moments: I = trace(M) * Id - M.
-  const tr = M[0] + M[4] + M[8];
-  const inertiaOrigin = [
-    tr - M[0], -M[1], -M[2],
-    -M[3], tr - M[4], -M[5],
-    -M[6], -M[7], tr - M[8],
-  ];
+  const tensor = (m) => {
+    const tr = m[0] + m[4] + m[8];
+    return [tr - m[0], -m[1], -m[2], -m[3], tr - m[4], -m[5], -m[6], -m[7], tr - m[8]];
+  };
+  const inertiaOrigin = tensor(W);
 
   let inertiaCentroid = null;
   if (centroid) {
     // Parallel axis theorem, subtracting the point-mass tensor of the whole
-    // volume sitting at the centroid.
-    const c = centroid;
-    const c2 = dot(c, c);
-    inertiaCentroid = inertiaOrigin.slice();
+    // volume sitting at the centroid, in the reference point's frame.
+    const c2 = dot(mid, mid);
+    inertiaCentroid = tensor(M);
     for (let r = 0; r < 3; r++) {
       for (let q = 0; q < 3; q++) {
-        inertiaCentroid[r * 3 + q] -= volume * ((r === q ? c2 : 0) - c[r] * c[q]);
+        inertiaCentroid[r * 3 + q] -= volume * ((r === q ? c2 : 0) - mid[r] * mid[q]);
       }
     }
   }

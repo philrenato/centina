@@ -319,6 +319,48 @@ function curveDomain(crv) {
   return Number.isFinite(u0) && Number.isFinite(u1) && u1 > u0 ? [u0, u1] : null;
 }
 
+// PolyCurve
+
+/* A PolyCurve's segments in order, a nested one's in its place. Each arrives as its NURBS form plus the kind the app
+   holds it as: 'Line', 'Polyline', or 'SketchCurve' for an arc or a freeform span. */
+function polyCurveSegments(rhino, pc, out = []) {
+  for (let i = 0; i < pc.segmentCount; i++) {
+    const seg = pc.segmentCurve(i), name = seg.constructor.name;
+    if (name === 'PolyCurve') { polyCurveSegments(rhino, seg, out); continue; }
+    const crv = curveFromRhino(seg.toNurbsCurve());
+    let type = 'SketchCurve';
+    if (name === 'LineCurve') type = 'Line';
+    else if (name === 'PolylineCurve') type = 'Polyline';
+    out.push({ type, ...crv });
+  }
+  return out;
+}
+
+/* A segment as the curve class its kind names: a line, a polyline, an arc where the points still make one, else NURBS. */
+function segmentToRhino(rhino, seg) {
+  const at = (p) => [p[0], p[1], p[2]];
+  if (seg.type === 'Line' && seg.ctrlPts.length === 2) return new rhino.LineCurve(at(seg.ctrlPts[0]), at(seg.ctrlPts[1]));
+  if (seg.type === 'Polyline' && seg.degree === 1) return polylineCurveOf(rhino, seg.ctrlPts.map(at));
+  const nc = curveToRhino(rhino, seg);
+  const analytic = analyticCurveOf(nc);
+  const geo = analytic && (analytic.curveKind === 'arc' || analytic.curveKind === 'circle') ? analyticCurveToRhino(rhino, analytic) : nc;
+  const domain = curveDomain(seg);
+  if (domain) geo.domain = domain;
+  return geo;
+}
+function polylineCurveOf(rhino, points) {
+  const pl = new rhino.Polyline();
+  for (const p of points) pl.add(p[0], p[1], p[2]);
+  return new rhino.PolylineCurve(pl);
+}
+
+// The segments as one ON_PolyCurve, or null where OpenNURBS will not chain them.
+function polyCurveToRhino(rhino, segments) {
+  const pc = new rhino.PolyCurve();
+  for (const seg of segments) if (!pc.appendSegment(segmentToRhino(rhino, seg))) return null;
+  return pc;
+}
+
 // Surface
 
 // Our surface: { degU, degV, knotsU, knotsV, ctrlNet: [i][j] = [x,y,z,w] }
@@ -396,21 +438,39 @@ export function surfaceFromRhino(rhinoSrf) {
 // So each segment is bisected while its midpoint sits further from the chord
 // than the file's own model tolerance, which ties the error to the number the
 // file itself declares as meaningful. A straight edge terminates immediately
-// at two points; a circle refines until it is a circle. The cap is a bound on
-// pathological input, not a target, and it is stated in the refusal path
-// rather than silently truncating.
+// at two points; a circle refines until it is a circle. A span is split while
+// its midpoint leaves the chord's midpoint, or a quarter point leaves the chord
+// (an S-shaped span passes through the middle of its own chord) or one of the
+// curve's knots inside it does, so no knot span hides between samples. The point
+// cap only bounds pathological input; reaching it refuses the edge.
+const MAX_EDGE_POINTS = 1 << 17;
+function distanceToSegment(p, a, b) {
+  const d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], len = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+  const t = len > 0 ? Math.min(1, Math.max(0, ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1] + (p[2] - a[2]) * d[2]) / len)) : 0;
+  return Math.hypot(p[0] - a[0] - t * d[0], p[1] - a[1] - t * d[1], p[2] - a[2] - t * d[2]);
+}
+function knotsInside(edge, t0, t1) {
+  try {
+    const list = edge.toNurbsCurve().knots(), out = [];
+    for (let i = 0; i < list.count; i++) {
+      const k = list.get(i);
+      if (k > t0 + (t1 - t0) * 1e-9 && k < t1 - (t1 - t0) * 1e-9 && k !== out[out.length - 1]) out.push(k);
+    }
+    return out;
+  } catch { return []; }
+}
 function sampleRhinoEdge(edge, reversed, tolerance) {
   const dom = edge.domain;
   const t0 = dom[0], t1 = dom[1];
   const at = (t) => { const p = edge.pointAt(t); return [p[0], p[1], p[2]]; };
   const tol = Math.max(tolerance || 0, 1e-9);
-  const MAX_POINTS = 2048;
+  const knots = knotsInside(edge, t0, t1).map((t) => ({ t, p: at(t) }));
   const pts = [at(t0)];
   // Explicit stack rather than recursion: a near-degenerate edge can subdivide
   // deeply, and blowing the call stack inside an import is a worse failure
   // than a coarse curve.
   const stack = [[t0, t1]];
-  while (stack.length && pts.length < MAX_POINTS) {
+  while (stack.length && pts.length < MAX_EDGE_POINTS) {
     const [a, b] = stack.pop();
     const pa = pts[pts.length - 1];
     const pb = at(b);
@@ -420,15 +480,15 @@ function sampleRhinoEdge(edge, reversed, tolerance) {
     // sagitta. Cheaper than a point-to-segment distance and identical to it
     // for the shallow arcs subdivision converges to.
     const cx = 0.5 * (pa[0] + pb[0]), cy = 0.5 * (pa[1] + pb[1]), cz = 0.5 * (pa[2] + pb[2]);
-    const sag = Math.hypot(pm[0] - cx, pm[1] - cy, pm[2] - cz);
-    if (sag > tol && (b - a) > 1e-12) { stack.push([m, b], [a, m]); }
+    const flat = Math.hypot(pm[0] - cx, pm[1] - cy, pm[2] - cz) <= tol
+      && distanceToSegment(at(0.5 * (a + m)), pa, pb) <= tol && distanceToSegment(at(0.5 * (m + b)), pa, pb) <= tol
+      && knots.every((k) => k.t <= a || k.t >= b || distanceToSegment(k.p, pa, pb) <= tol);
+    if (!flat && (b - a) > 1e-12) { stack.push([m, b], [a, m]); }
     else { pts.push(pb); }
   }
   // Hitting the cap means the walk stopped before the edge's end, so the
   // polyline does not reach the next trim's start and the loop it belongs to
   // would close across a gap — a boundary that is wrong rather than coarse.
-  // Refuse the loop instead: the caller falls back to the untrimmed face and
-  // the app names it.
   if (stack.length) return null;
   return reversed ? pts.reverse() : pts;
 }
@@ -443,6 +503,13 @@ function sampleRhinoEdge(edge, reversed, tolerance) {
 // a face whose outer loop is the full parametric rectangle and a face trimmed
 // down to a sliver are both legitimate, and area-ranking guesses wrong exactly
 // where a hole approaches the size of its face.
+function spansSurface(face, points, tolerance) {
+  const box = face.underlyingSurface?.()?.getBoundingBox?.();
+  if (!box || !points.length) return false;
+  const size = Math.hypot(...[0, 1, 2].map((k) => box.max[k] - box.min[k]));
+  const reach = Math.hypot(...[0, 1, 2].map((k) => Math.max(...points.map((p) => p[k])) - Math.min(...points.map((p) => p[k]))));
+  return size <= reach + 10 * (tolerance || 0);
+}
 export function faceTrimLoopsFromRhino(brep, face, tolerance) {
   const loops = face.loops;
   if (!loops || typeof loops.count !== 'number') return null;
@@ -457,7 +524,7 @@ export function faceTrimLoopsFromRhino(brep, face, tolerance) {
     const polyline = [];
     const parts = [];
     const used = new Set();
-    let readable = true, traced = true, seam = false;
+    let readable = true, traced = true, seam = false, loosest = 0;
     for (let j = 0; j < trims.count; j++) {
       const trim = trims.get(j);
       const flat = typeof trim.uvSamples === 'function' ? trim.uvSamples(32) : [];
@@ -471,11 +538,17 @@ export function faceTrimLoopsFromRhino(brep, face, tolerance) {
       // An edge the loop walks twice is the surface's seam.
       if (used.has(trim.edgeIndex)) seam = true;
       used.add(trim.edgeIndex);
-      let pts;
-      try { pts = sampleRhinoEdge(edges.get(trim.edgeIndex), !!trim.isReversed, tolerance); }
-      catch { readable = false; break; }
-      if (!pts) { readable = false; break; } // the walk hit its point cap short of the edge's end
-      parts.push({ points: pts, uv });
+      let pts, own = 0;
+      try {
+        const edge = edges.get(trim.edgeIndex);
+        // How far the file records this edge standing off its faces; unset is negative.
+        own = edge.tolerance > 0 ? edge.tolerance : 0;
+        pts = sampleRhinoEdge(edge, !!trim.isReversed, tolerance);
+      }
+      catch (e) { readable = `an edge could not be read (${(e && e.message) || e})`; break; }
+      if (!pts) { readable = 'an edge is too long for the file tolerance to be sampled'; break; }
+      parts.push({ points: pts, uv, ...(own ? { tolerance: own } : {}) });
+      loosest = Math.max(loosest, own);
       // Drop the joint duplicate: consecutive trims share a vertex, and two
       // edges' own ends meet there only to within the file's tolerance. Keeping
       // both leaves a segment shorter than that tolerance, pointing anywhere,
@@ -483,11 +556,16 @@ export function faceTrimLoopsFromRhino(brep, face, tolerance) {
       const start = polyline.length && nearPoint3(polyline[polyline.length - 1], pts[0], tolerance) ? 1 : 0;
       for (let k = start; k < pts.length; k++) polyline.push(pts[k]);
     }
-    if (!readable || polyline.length < 3) continue;
+    // A loop that cannot be read refuses its face by name; without it a hole would fill.
+    if (readable !== true) { out.push({ kind, polyline: [], unread: readable }); continue; }
     // Closed by convention everywhere else in this project's loop handling —
     // so the repeated last point is dropped rather than carried.
-    if (nearPoint3(polyline[0], polyline[polyline.length - 1], tolerance)) polyline.pop();
-    if (polyline.length >= 3) out.push({ kind, polyline, ...(traced ? { trims: parts } : {}), ...(seam ? { seam } : {}) });
+    if (polyline.length > 2 && nearPoint3(polyline[0], polyline[polyline.length - 1], tolerance)) polyline.pop();
+    // An outer boundary that comes to nothing would leave the face whole without a
+    // word. On a sliver thinner than the tolerance it spans the whole surface, and
+    // whole is what the face is.
+    if (polyline.length < 3 && kind === 'outer' && !spansSurface(face, polyline, tolerance)) out.push({ kind, polyline: [], unread: 'its edges come to fewer than three places' });
+    if (polyline.length >= 3) out.push({ kind, polyline, ...(traced ? { trims: parts } : {}), ...(seam ? { seam } : {}), ...(loosest ? { tolerance: loosest } : {}) });
   }
   return out.length ? out : null;
 }
@@ -1118,6 +1196,31 @@ export function subdToRhino(rhino, obj) {
 }
 // A mesh of triangles and quads in world space: { vertices: [[x,y,z]],
 // faces: [[a,b,c] | [a,b,c,d]] }.
+/* A polygon of more than four corners as triangles with its own winding: ears are clipped in the plane its normal
+   leans on least, so a concave face is not covered outside its outline. */
+function earClip(face, vertices) {
+  const P = face.map((i) => vertices[i]), n = [0, 0, 0];
+  P.forEach((p, i) => {
+    const q = P[(i + 1) % P.length];
+    n[0] += (p[1] - q[1]) * (p[2] + q[2]); n[1] += (p[2] - q[2]) * (p[0] + q[0]); n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+  });
+  const k = n.map(Math.abs).indexOf(Math.max(...n.map(Math.abs))), i = (k + 1) % 3, j = (k + 2) % 3, sign = Math.sign(n[k]) || 1;
+  const turn = (a, b, c) => sign * ((b[i] - a[i]) * (c[j] - a[j]) - (b[j] - a[j]) * (c[i] - a[i]));
+  const left = face.map((_, at) => at), out = [];
+  while (left.length > 3) {
+    let ear = left.findIndex((b, at) => {
+      const a = left[(at + left.length - 1) % left.length], c = left[(at + 1) % left.length];
+      return turn(P[a], P[b], P[c]) > 0 && !left.some((m) => m !== a && m !== b && m !== c
+        && turn(P[a], P[b], P[m]) >= 0 && turn(P[b], P[c], P[m]) >= 0 && turn(P[c], P[a], P[m]) >= 0);
+    });
+    if (ear < 0) ear = 0;   // an outline crossing itself has no ear: every corner still gets its triangle
+    out.push([face[left[(ear + left.length - 1) % left.length]], face[left[ear]], face[left[(ear + 1) % left.length]]]);
+    left.splice(ear, 1);
+  }
+  out.push(left.map((at) => face[at]));
+  return out;
+}
+
 export function meshToRhino(rhino, obj) {
   const mesh = new rhino.Mesh();
   const mv = mesh.vertices(), mf = mesh.faces();
@@ -1125,6 +1228,7 @@ export function meshToRhino(rhino, obj) {
   for (const f of obj.faces || []) {
     if (f.length === 3) mf.addTriFace(f[0], f[1], f[2]);
     else if (f.length === 4) mf.addQuadFace(f[0], f[1], f[2], f[3]);
+    else if (f.length > 4) for (const [a, b, c] of earClip(f, obj.vertices)) mf.addTriFace(a, b, c);
   }
   if (!mf.count) return { reason: 'no faces' };
   if (typeof mesh.normals === 'function') { try { mesh.normals().computeNormals(); } catch { /* normals are derived, the mesh stands without them */ } }
@@ -1329,15 +1433,16 @@ export function exportDocument(rhino, payload, { tessellateBrep = null } = {}) {
   const mmPer = unitKey && MM_PER_UNIT[unitKey.toLowerCase()] ? MM_PER_UNIT[unitKey.toLowerCase()] : 1;
   doc.settings().modelUnitSystem = mmPer === 1 ? rhino.UnitSystem.Millimeters : rhino.UnitSystem[unitKey];
   const toUnit = (g) => { if (mmPer !== 1 && g && typeof g.scale === 'function') g.scale(1 / mmPer); return g; };
-  if (Number.isFinite(payload.tolerance)) {
-    doc.settings().modelAbsoluteTolerance = payload.tolerance / mmPer;
-  }
+  // `fileTolerance` is the one the document's file came with, when it is not the one the geometry is built at.
+  const stated = Number.isFinite(payload.fileTolerance) ? payload.fileTolerance : payload.tolerance;
+  if (Number.isFinite(stated)) doc.settings().modelAbsoluteTolerance = stated / mmPer;
   // The document's note, as Rhino's document text (Document User Text) under "Note".
+  if (typeof doc.strings === 'function') for (const [key, value] of Object.entries(payload.docStrings || {})) doc.strings().set(key, String(value));
   if (typeof payload.note === 'string' && payload.note.trim() && typeof doc.strings === 'function') doc.strings().set('Note', payload.note);
 
   const layerIdToIndex = new Map();
   const layerIdToGuid = new Map();
-  for (const layer of payload.layers || []) {
+  for (const layer of parentsFirst(payload.layers || [])) {
     const rlayer = new rhino.Layer();
     rlayer.name = layer.name;
     /* Alpha must be set, or Rhino cannot shade the layer. rhino3dm's color
@@ -1392,10 +1497,13 @@ export function exportDocument(rhino, payload, { tessellateBrep = null } = {}) {
   const fromObject = rhino.ObjectMaterialSource && rhino.ObjectMaterialSource.MaterialFromObject;
   const attrsOf = (obj) => {
     const attrs = new rhino.ObjectAttributes();
-    if (obj.name) attrs.name = obj.name;
+    if (obj.name && !obj.unnamed) attrs.name = obj.name;
+    setExtraAttributes(rhino, attrs, obj.extra);
     if (obj.material && fromObject != null) { const mi = materialIndex(obj.material); if (mi >= 0) { attrs.materialIndex = mi; attrs.materialSource = fromObject; } }
     for (const gname of obj.groups || []) attrs.addToGroup(groupIndex(String(gname)));
     for (const [key, value] of Object.entries(obj.userStrings || {})) attrs.setUserString(key, String(value));
+    if (obj.hidden) attrs.mode = rhino.ObjectMode.Hidden;
+    else if (obj.locked) attrs.mode = rhino.ObjectMode.Locked;
     if (obj.layerId != null && layerIdToIndex.has(obj.layerId)) {
       attrs.layerIndex = layerIdToIndex.get(obj.layerId);
     }
@@ -1441,9 +1549,12 @@ export function exportDocument(rhino, payload, { tessellateBrep = null } = {}) {
          parameters and whose curve disagree. Asking OpenNURBS makes the two
          ends of this module symmetric — export and import ask the same
          question of the same evaluator — and it costs the caller nothing. */
-      const analytic = analyticCurveOf(nc);
+      const chain = obj.segments && obj.segments.length ? polyCurveToRhino(rhino, obj.segments) : null;
+      const analytic = chain ? null : analyticCurveOf(nc);
       const analyticGeo = analytic ? analyticCurveToRhino(rhino, analytic) : null;
-      if (analyticGeo) {
+      if (chain) {
+        sink.addCurve(toUnit(chain), attrs);
+      } else if (analyticGeo) {
         const domain = curveDomain(obj);
         if (domain) analyticGeo.domain = domain;
         sink.addCurve(toUnit(analyticGeo), attrs);
@@ -1485,6 +1596,8 @@ export function exportDocument(rhino, payload, { tessellateBrep = null } = {}) {
             const fattrs = new rhino.ObjectAttributes();
             if (face.name) fattrs.name = face.name;
             fattrs.layerIndex = attrs.layerIndex;
+            if (obj.hidden) fattrs.mode = rhino.ObjectMode.Hidden;
+            else if (obj.locked) fattrs.mode = rhino.ObjectMode.Locked;
             if (fromObject != null && attrs.materialSource === fromObject) { fattrs.materialIndex = attrs.materialIndex; fattrs.materialSource = fromObject; }
             addBrep(sink, fb.brep, fattrs);
             wrote++;
@@ -1513,11 +1626,13 @@ export function exportDocument(rhino, payload, { tessellateBrep = null } = {}) {
   };
   /* A block is one definition and one reference per placement. Its members are
      written exactly as loose objects are (same geometry paths, same attributes),
-     but into the definition, at the origin the placements are measured from; each
-     placement is a 4x4 row-major transform in millimetres, so its translation is
-     divided by mmPer here as the geometry is, and its rotation part is unit-free.
-     A member the writer refuses is named in `skipped`; a block left with no member
-     writes no definition. */
+     but into the definition, at the origin the placements are measured from. A
+     member `{ kind: 'ref', key, xf }` places an earlier block (by its `key`) inside
+     this one. A placement is a 4x4 row-major transform in millimetres, as an array
+     or as `{ xf, name, layerId, ... }` with its own attributes; without them it
+     takes the block's. The translation is divided by mmPer here as the geometry
+     is, and the rotation part is unit-free. A member the writer refuses is named
+     in `skipped`; a block left with no member writes no definition. */
   const defSink = (geos, atts) => ({
     add: (g, a) => { geos.push(g); atts.push(a); },
     addCurve: (g, a) => { geos.push(g); atts.push(a); },
@@ -1525,19 +1640,44 @@ export function exportDocument(rhino, payload, { tessellateBrep = null } = {}) {
     addMesh: (g, a) => { geos.push(g); atts.push(a); },
     addPoint: (xyz, a) => { geos.push(new rhino.Point(xyz)); atts.push(a); },
   });
+  const xformOf = (row) => {
+    const xf = rhino.Transform.identity();
+    const set = ['m00', 'm01', 'm02', 'm03', 'm10', 'm11', 'm12', 'm13', 'm20', 'm21', 'm22', 'm23', 'm30', 'm31', 'm32', 'm33'];
+    for (let i = 0; i < row.length; i++) xf[set[i]] = (i === 3 || i === 7 || i === 11) ? row[i] / mmPer : row[i];
+    return xf;
+  };
+  // Colour and material "by parent" are set on a definition's member or nested reference, never on a loose object.
+  const memberAttrsOf = (m) => {
+    const a = attrsOf(m);
+    // A definition member's mode says it is a definition member; hiding it is its visibility.
+    if (m.hidden) a.visible = false;
+    if (m.colorFromParent && rhino.ObjectColorSource) a.colorSource = rhino.ObjectColorSource.ColorFromParent;
+    if (m.materialFromParent && rhino.ObjectMaterialSource) a.materialSource = rhino.ObjectMaterialSource.MaterialFromParent;
+    return a;
+  };
+  const defIdByKey = new Map(), defNames = new Set();
   const writeBlock = (blk) => {
     const geos = [], atts = [];
     const sink = defSink(geos, atts);
-    for (const m of blk.members || []) writeLeaf(m, attrsOf(m), sink);
+    for (const m of blk.members || []) {
+      if (m.kind !== 'ref') { writeLeaf(m, memberAttrsOf(m), sink); continue; }
+      const id = defIdByKey.get(m.key);
+      if (id) sink.add(new rhino.InstanceReference(id, xformOf(m.xf)), memberAttrsOf(m));
+      else skipped.push({ name: m.name || null, kind: 'block reference (its definition was not written)' });
+    }
     if (!geos.length) return;
-    const defIndex = doc.instanceDefinitions().add(blk.name || 'Block', '', '', '', [0, 0, 0], geos, atts);
+    // Definition names are unique in a file.
+    const base = blk.name || 'Block';
+    let name = base;
+    for (let n = 2; defNames.has(name.toLowerCase()); n++) name = `${base} ${n}`;
+    defNames.add(name.toLowerCase());
+    const defIndex = doc.instanceDefinitions().add(name, blk.description || '', '', '', [0, 0, 0], geos, atts);
     if (defIndex < 0) { skipped.push({ name: blk.name || null, kind: 'block (OpenNURBS refused the definition)' }); return; }
     const defId = doc.instanceDefinitions().get(defIndex).id;
-    for (const row of blk.placements || []) {
-      const xf = rhino.Transform.identity();
-      const set = ['m00', 'm01', 'm02', 'm03', 'm10', 'm11', 'm12', 'm13', 'm20', 'm21', 'm22', 'm23', 'm30', 'm31', 'm32', 'm33'];
-      set.forEach((k, i) => { xf[k] = (i === 3 || i === 7 || i === 11) ? row[i] / mmPer : row[i]; });
-      doc.objects().add(new rhino.InstanceReference(defId, xf), attrsOf(blk));
+    if (blk.key != null) defIdByKey.set(blk.key, defId);
+    for (const p of blk.placements || []) {
+      const own = Array.isArray(p) ? blk : p;
+      doc.objects().add(new rhino.InstanceReference(defId, xformOf(Array.isArray(p) ? p : p.xf)), attrsOf(own));
     }
   };
   const docSink = { add: (g, a) => doc.objects().add(g, a), addCurve: (g, a) => doc.objects().addCurve(g, a), addSurface: (g, a) => doc.objects().addSurface(g, a), addMesh: (g, a) => doc.objects().addMesh(g, a), addPoint: (p, a) => doc.objects().addPoint(p, a) };
@@ -1563,12 +1703,34 @@ export function exportDocument(rhino, payload, { tessellateBrep = null } = {}) {
 // "face N" suffix. worker.js turns these plain objects back into table
 // entries (a curve/surface imports as a plain baked leaf, no history, the
 // same as Bake).
-// Millimetres per unit for the unit systems a model is authored in. The app is millimetre-only, so a file in any of
-// these is converted on import; a file with no unit system (None, Unset, Custom) is read as millimetres, as before.
-const MM_PER_UNIT = {
+// Millimetres per unit for every unit system openNURBS names. The app is millimetre-only, so a file in any of these
+// is converted on import. A file that declares no unit (None, Unset, or a custom unit with no size) is read as
+// millimetres and the reader says so (`unitsUnknown`).
+export const MM_PER_UNIT = {
   angstroms: 1e-7, nanometers: 1e-6, microns: 1e-3, millimeters: 1, centimeters: 10, decimeters: 100, meters: 1000,
-  kilometers: 1e6, microinches: 25.4e-6, mils: 0.0254, inches: 25.4, feet: 304.8, yards: 914.4,
+  dekameters: 1e4, hectometers: 1e5, kilometers: 1e6, megameters: 1e9, gigameters: 1e12,
+  microinches: 25.4e-6, mils: 0.0254, inches: 25.4, feet: 304.8, yards: 914.4, miles: 1609344,
+  printerpoints: 25.4 / 72, printerpicas: 25.4 / 6, nauticalmiles: 1852000,
+  astronomicalunits: 1.495978707e14, lightyears: 9.4607304725808e18, parsecs: 3.08567758149137e19,
 };
+
+/* A custom unit's size, which the binding does not expose: meters per unit from the model units chunk of the file
+   (chunk version, unit system, three tolerances, display mode, precision, then the double). Null when not found. */
+function customMmPerUnit(bytes) {
+  const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const view = new DataView(u.buffer, u.byteOffset, u.byteLength);
+  const CUSTOM = 11, HEAD = 4 + 4 + 3 * 8 + 4 + 4;
+  for (let i = 0; i + 80 < u.length; i++) {
+    if (u[i] !== 0x31 || u[i + 1] !== 0x80 || u[i + 2] !== 0 || u[i + 3] !== 0x20) continue;
+    for (const at of [i + 12, i + 8]) {   // 8-byte chunk lengths from archive version 50, 4 before
+      const version = view.getInt32(at, true);
+      if (version < 101 || version > 199 || view.getInt32(at + 4, true) !== CUSTOM) continue;
+      const meters = view.getFloat64(at + HEAD, true);
+      return meters > 0 && Number.isFinite(meters) ? meters * 1000 : null;
+    }
+  }
+  return null;
+}
 
 // Object user strings as a plain {key: value}, or null when the object carries none.
 function userStringsOf(attrs) {
@@ -1638,6 +1800,72 @@ function geometryFromFiled(rhino, text) {
   return geometry;
 }
 
+// Layers with every parent ahead of its children, which is what adding them one at a time needs; the file may list
+// them in any order. A parent missing from the list, or a cycle, leaves the layer where it falls.
+function parentsFirst(list) {
+  const byId = new Map(list.map((l) => [l.id, l])), done = new Set(), out = [];
+  const put = (l, open) => {
+    if (done.has(l.id) || open.has(l.id)) return;
+    open.add(l.id);
+    const parent = l.parentId != null ? byId.get(l.parentId) : null;
+    if (parent) put(parent, open);
+    done.add(l.id);
+    out.push(l);
+  };
+  for (const l of list) put(l, new Set());
+  return out;
+}
+
+/* A parent listed after its child in the layer table reads back as no parent: the binding's reader only resolves one
+   it has already met. A layer record stores its id and then its parent's, so the parent is taken from the file: the
+   16 bytes after a layer's id, when they are another layer's id. Returns child id to parent id. */
+function filedLayerParents(bytes, ids) {
+  const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const view = new DataView(u.buffer, u.byteOffset, u.byteLength);
+  const stored = (id) => {
+    const h = id.replaceAll('-', '').match(/../g).map((x) => parseInt(x, 16));
+    return [h[3], h[2], h[1], h[0], h[5], h[4], h[7], h[6], ...h.slice(8)];
+  };
+  const byHead = new Map();
+  for (const id of ids) {
+    const b = stored(id);
+    byHead.set((b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) >>> 0, { id, b });
+  }
+  const at = (i, b) => { for (let k = 0; k < 16; k++) if (u[i + k] !== b[k]) return false; return true; };
+  const out = new Map(), seen = new Set();
+  // The layer table comes before the objects, so the walk ends once every layer's record has been passed.
+  for (let i = 0; i + 32 <= u.length && seen.size < byHead.size; i++) {
+    const own = byHead.get(view.getUint32(i, true));
+    if (!own || !at(i, own.b)) continue;
+    const next = byHead.get(view.getUint32(i + 16, true));
+    if (next && next.id !== own.id && at(i + 16, next.b)) { out.set(own.id, next.id); seen.add(own.id); i += 31; }
+    else if (u.subarray(i + 16, i + 32).every((x) => x === 0)) { seen.add(own.id); i += 31; }
+  }
+  return out;
+}
+
+/* Object attributes the app has no control for, carried as { name: value } when a file sets one away from its
+   default, and written back as they were. Enumerations travel as their numbers. */
+const EXTRA_ATTRIBUTES = ['wireDensity', 'plotWeight', 'displayOrder', 'url', 'castsShadows', 'receivesShadows'];
+const EXTRA_ENUMS = { colorSource: 'ObjectColorSource', plotWeightSource: 'ObjectPlotWeightSource', linetypeSource: 'ObjectLinetypeSource', plotColorSource: 'ObjectPlotColorSource', objectDecoration: 'ObjectDecoration' };
+function extraAttributesOf(rhino, attrs, plain) {
+  const out = {};
+  for (const k of EXTRA_ATTRIBUTES) if (attrs[k] !== plain[k]) out[k] = attrs[k];
+  for (const k of Object.keys(EXTRA_ENUMS)) if (k !== 'colorSource' && attrs[k] != null && attrs[k].value !== plain[k]?.value) out[k] = attrs[k].value;
+  if (out.plotColorSource != null && attrs.plotColor) out.plotColor = attrs.plotColor;
+  // A color of the object's own travels as `color`; only the other sources (material, parent) are an attribute.
+  const source = attrs.colorSource, CS = rhino.ObjectColorSource;
+  if (CS && source != null && source.value !== CS.ColorFromLayer.value && source.value !== CS.ColorFromObject.value) out.colorSource = source.value;
+  return Object.keys(out).length ? out : null;
+}
+function setExtraAttributes(rhino, attrs, extra) {
+  for (const [k, v] of Object.entries(extra || {})) {
+    if (!EXTRA_ENUMS[k]) { attrs[k] = v; continue; }
+    const member = Object.values(rhino[EXTRA_ENUMS[k]] || {}).find((m) => m && m.value === v);
+    if (member) attrs[k] = member;
+  }
+}
+
 export function importDocument(rhino, bytes) {
   const doc = rhino.File3dm.fromByteArray(bytes);
   const fileVersion = Number(doc.archiveVersion) || 80;
@@ -1662,7 +1890,8 @@ export function importDocument(rhino, bytes) {
     }
     return null;
   })();
-  const mmPerUnit = (units && MM_PER_UNIT[units]) || 1;
+  const unitSize = units === 'customunits' ? customMmPerUnit(bytes) : MM_PER_UNIT[units] || null;
+  const mmPerUnit = unitSize || 1;
   const tolerance = doc.settings().modelAbsoluteTolerance * mmPerUnit;
 
   const layerGuidToId = new Map();
@@ -1673,11 +1902,11 @@ export function importDocument(rhino, bytes) {
     layerGuidToId.set(l.id, i);
   }
   const NIL_GUID = '00000000-0000-0000-0000-000000000000';
+  const filed = rlayers.count > 1 ? filedLayerParents(bytes, [...layerGuidToId.keys()].map(String)) : new Map();
   for (let i = 0; i < rlayers.count; i++) {
     const l = rlayers.get(i);
-    const parentId = l.parentLayerId && l.parentLayerId !== NIL_GUID && layerGuidToId.has(l.parentLayerId)
-      ? layerGuidToId.get(l.parentLayerId)
-      : null;
+    const own = l.parentLayerId && l.parentLayerId !== NIL_GUID ? l.parentLayerId : filed.get(String(l.id));
+    const parentId = own && layerGuidToId.has(own) ? layerGuidToId.get(own) : null;
     // visible/locked ride back too.
     layers.push({ id: i, name: l.name || `Layer${i}`, color: l.color, parentId,
       visible: l.visible !== false, locked: !!l.locked,
@@ -1711,11 +1940,38 @@ export function importDocument(rhino, bytes) {
   let placements = 0;
   const memberAttrs = (ma, ra, blockName) => {
     const own = { name: ma.name || blockName };
+    // A part of a hidden or locked placement is hidden or locked with it.
+    if (MODE && (ra.mode === MODE.Hidden || ra.mode === MODE.Locked)) own.mode = ra.mode;
     if (CS && ma.colorSource === CS.ColorFromParent) { own.colorSource = ra.colorSource; own.objectColor = ra.objectColor; }
     if (MS && ma.materialSource === MS.MaterialFromParent) { own.materialSource = ra.materialSource; own.materialIndex = ra.materialIndex; }
     return new Proxy(ma, { get: (t, k) => (k in own ? own[k] : (typeof t[k] === 'function' ? t[k].bind(t) : t[k])) });
   };
-  const place = (ref, refAttrs, outer, depth, label) => {
+  /* What the placements were, for writing them back as blocks: per leaf, the chain of references that reached it
+     (definition, member index, transform, the reference's own attributes) and the member as the definition holds it.
+     The definition's key is unique to this read, so two files' blocks never merge. */
+  const readKey = Math.random().toString(36).slice(2, 10);
+  let placed = 0;
+  const layerOfAttrs = (a) => (a.layerIndex >= 0 && a.layerIndex < layers.length ? a.layerIndex : null);
+  const materialOfAttrs = (a) => {
+    try { return MS && a.materialSource === MS.MaterialFromObject && a.materialIndex >= 0 && a.materialIndex < doc.materials().count ? materialFromRhino(doc.materials().get(a.materialIndex)) : null; } catch { return null; }
+  };
+  const blockAttrs = (a) => {
+    const c = a.objectColor, us = userStringsOf(a), material = materialOfAttrs(a);
+    return {
+      name: a.name || null, layerId: layerOfAttrs(a), ...flagsOf(a),
+      ...(CS && a.colorSource === CS.ColorFromObject && c ? { color: { r: c.r, g: c.g, b: c.b, a: c.a == null ? 255 : c.a } } : {}),
+      ...(CS && a.colorSource === CS.ColorFromParent ? { colorFromParent: true } : {}),
+      ...(MS && a.materialSource === MS.MaterialFromParent ? { materialFromParent: true } : {}),
+      ...(material ? { material } : {}), ...(us ? { userStrings: us } : {}),
+      groups: (typeof a.getGroupList === 'function' ? (a.getGroupList() || []) : []).map((gi) => groupNames[gi]).filter((g) => g != null),
+    };
+  };
+  const flagsOf = (a) => ({
+    ...((MODE && a.mode === MODE.Hidden) || a.visible === false ? { hidden: true } : {}),
+    ...(MODE && a.mode === MODE.Locked ? { locked: true } : {}),
+  });
+  const rowsOf = (t) => ['m00', 'm01', 'm02', 'm03', 'm10', 'm11', 'm12', 'm13', 'm20', 'm21', 'm22', 'm23'].map((k, i) => t[k] * (i % 4 === 3 ? mmPerUnit : 1));
+  const place = (ref, refAttrs, outer, depth, label, chain, own, out) => {
     const idef = idefById.get(String(ref.parentIdefId));
     if (!idef || depth > 8) { skipped.push({ name: refAttrs.name || null, objectType: idef ? 'Block (nested too deep)' : 'Block (its definition is missing)' }); return; }
     const xf = outer ? rhino.Transform.multiply(outer, ref.xform) : ref.xform;
@@ -1723,23 +1979,35 @@ export function importDocument(rhino, bytes) {
     // A placement of one part is that part; a group of one would only be noise.
     const several = ids.length > 1 || ids.some((id) => { const m = doc.objects().findId(id); return m && OT && m.geometry().objectType === OT.InstanceReference; });
     const group = label || (several ? `${idef.name || 'Block'} ${++placements}` : null);
-    for (const id of ids) {
-      const m = doc.objects().findId(id);
-      if (!m) continue;
-      const mg = m.geometry(), ma = memberAttrs(m.attributes(), refAttrs, idef.name || 'Block');
-      if (OT && mg.objectType === OT.InstanceReference) { place(mg, ma, xf, depth + 1, group); continue; }
+    for (let i = 0; i < ids.length; i++) {
+      const m = doc.objects().findId(ids[i]);
+      if (!m) { out.lost = true; continue; }
+      const mg = m.geometry(), raw = m.attributes(), ma = memberAttrs(raw, refAttrs, idef.name || 'Block');
+      const step = { def: `${readKey}:${idef.id}`, name: idef.name || 'Block', description: idef.description || '', n: ids.length, i, xf: rowsOf(ref.xform), attrs: own };
+      if (OT && mg.objectType === OT.InstanceReference) { place(mg, ma, xf, depth + 1, group, [...chain, step], blockAttrs(raw), out); continue; }
+      let filed = null;
+      try { filed = geometryAsFiled(rhino, mg, fileVersion); } catch { filed = null; }
       const g = mg.duplicate();
-      if (!g.transform(xf)) { skipped.push({ name: ma.name, objectType: 'Block part (its transform was refused)' }); continue; }
-      items.push({ attrs: ma, geo: g, extraGroups: group ? [group] : [] });
+      if (!g.transform(xf)) { out.lost = true; skipped.push({ name: ma.name, objectType: 'Block part (its transform was refused)' }); continue; }
+      const item = { attrs: ma, geo: g, extraGroups: group ? [group] : [] };
+      if (filed) item.block = { chain: [...chain, step], geo: filed, mm: mmPerUnit, leaf: blockAttrs(raw) };
+      else out.lost = true;
+      items.push(item);
+      out.leaves.push(item);
     }
   };
   for (let i = 0; i < robjs.count; i++) {
     const o = robjs.get(i), attrs = o.attributes();
     if (MODE && attrs.mode === MODE.InstanceDefinitionObject) continue;
     const geo = o.geometry();
-    if (OT && geo && geo.objectType === OT.InstanceReference) place(geo, attrs, null, 0, null);
-    else items.push({ attrs, geo, extraGroups: [] });
+    if (OT && geo && geo.objectType === OT.InstanceReference) {
+      const out = { leaves: [], lost: false }, at = `${readKey}:${++placed}`;
+      place(geo, attrs, null, 0, null, [], blockAttrs(attrs), out);
+      // A placement missing a part cannot be rebuilt as its block: its parts stay loose.
+      for (const item of out.leaves) if (item.block) { if (out.lost) delete item.block; else Object.assign(item.block, { at, leaves: out.leaves.length }); }
+    } else items.push({ attrs, geo, extraGroups: [] });
   }
+  const plain = new rhino.ObjectAttributes();
   // One object that fails to convert is named in `skipped`; the rest still arrive.
   for (const item of items) try {
     const attrs = item.attrs;
@@ -1800,7 +2068,8 @@ export function importDocument(rhino, bytes) {
       const analytic = analyticCurveOf(geo);
       objects.push({ kind: 'curve', layerId, name, color: objColor, ...curveFromRhino(nc),
         curveKind: analytic ? analytic.curveKind : null,
-        ...(analytic ? analytic.fields : {}) });
+        ...(analytic ? analytic.fields : {}),
+        ...(geo.constructor.name === 'PolyCurve' ? { segments: polyCurveSegments(rhino, geo) } : {}) });
     } else if (geo.objectType === rhino.ObjectType.Surface) {
       const ns = geo.toNurbsSurface();
       objects.push({ kind: 'surface', layerId, name, color: objColor, ...surfaceFromRhino(ns) });
@@ -1877,7 +2146,10 @@ export function importDocument(rhino, bytes) {
     else if (passenger) skipped.push({ name, objectType: unread || 'Text dot' });
     // Once per file object, on its first record; a dimension is rebuilt from its recipe, its style living in the document.
     if (asFiled && objects.length > objectsBefore && objects[objectsBefore].kind !== 'dimension') objects[objectsBefore].kept = { geo: asFiled, mm: mmPerUnit };
+    if (item.block && objects.length > objectsBefore) objects[objectsBefore].block = item.block;
     if (groups.length) for (let k = objectsBefore; k < objects.length; k++) objects[k].groups = groups;
+    const extra = extraAttributesOf(rhino, attrs, plain);
+    for (let k = objectsBefore; k < objects.length; k++) Object.assign(objects[k], flagsOf(attrs), extra ? { extra } : null);
     // The object's own user strings and id travel with what it became, so a caller can read who wrote it.
     if (objects.length > objectsBefore) {
       const us = userStringsOf(attrs);
@@ -1902,5 +2174,5 @@ export function importDocument(rhino, bytes) {
     skipped.push({ name: item.attrs.name || null, objectType: `Unreadable object (${(err && err.message) || err})` });
   }
 
-  return { tolerance, units, mmPerUnit, layers, objects, skipped, docStrings: docStringsOf(doc), namedViews: readNamedViews(doc, mmPerUnit) };
+  return { tolerance, units, mmPerUnit, ...(unitSize ? {} : { unitsUnknown: true }), layers: parentsFirst(layers), objects, skipped, docStrings: docStringsOf(doc), namedViews: readNamedViews(doc, mmPerUnit) };
 }

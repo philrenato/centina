@@ -138,6 +138,7 @@ export * from './brepmesh.mjs';
 export * from './cagefeatures.mjs';
 export * from './exactbounds.mjs';
 export * from './torus-corner.mjs';
+export * from './g2corner.mjs';
 
 // The three disambiguations. Import the module directly for the bare name.
 export { mergeFaces as mergeArrangementFaces } from './arrangement.mjs';

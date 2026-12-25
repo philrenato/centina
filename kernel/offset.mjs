@@ -491,9 +491,10 @@ function shellOrientOutward(pts, faces) {
   // per-component divergence-theorem volume; a negative one is inside-out
   for (const comp of comps) {
     let vol = 0;
+    const o = pts[loops[comp[0]][0]], off = (v) => [pts[v][0] - o[0], pts[v][1] - o[1], pts[v][2] - o[2]];
     for (const fi of comp) {
-      const l = loops[fi], p0 = pts[l[0]];
-      for (let i = 1; i + 1 < l.length; i++) vol += shellDot(p0, shellCross(pts[l[i]], pts[l[i + 1]])) / 6;
+      const l = loops[fi], p0 = off(l[0]);
+      for (let i = 1; i + 1 < l.length; i++) vol += shellDot(p0, shellCross(off(l[i]), off(l[i + 1]))) / 6;
     }
     if (vol < 0) for (const fi of comp) loops[fi].reverse();
   }

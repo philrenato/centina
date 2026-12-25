@@ -9,7 +9,9 @@
 //     on one axis, share area and no curve, so the outline of each is drawn on
 //     the other instead. Those outlines are the cuts, and which way the two faces
 //     look decides what is kept. A round wall is worked on unrolled, where its
-//     rims are straight and the two faces' chords agree.
+//     rims are straight and the two faces' chords agree. Any other two curved
+//     faces of one surface (sphere, cone, torus, a copy however parametrized)
+//     are worked in space, on the surface itself.
 //   - What was not found. Every stretch that could not be followed, every place
 //     the solids only touch, and whether the search proved itself complete
 //     (ssicells.mjs) travel with the result, with points a caller can show.
@@ -31,6 +33,8 @@ const CORNER_REACH = 0.02;     // how far from an outline's corner a run may be 
 const REFUSALS_SHOWN = 6;      // places a refusal points at
 const SWEEP_DEDUPE = 0.02;     // two runs this close along their whole length are one curve
 const SWEEP_DEDUPE_SHARE = 4e-4; // and never further apart than this share of the smaller solid, so a small part keeps its curves
+const SKIN_PAST = 1e-7;        // how far past a curved face's border still counts as on it, when the border itself is sought
+const SKIN_CELLS = 8;          // cells each way in which two curved surfaces are looked at for a patch they share
 
 export function faceBox(srf) {
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
@@ -220,6 +224,8 @@ function sameRun(a, b, tol) {
 
 // ---- Faces that lie on each other
 
+const IN_SPACE = { to: (p) => p }; // the frame of two faces taken where they stand
+
 function frameOf(plane) {
   const n = plane.normal;
   const e1 = (() => { const c = cross(n, Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0]); return scale(c, 1 / length(c)); })();
@@ -310,6 +316,123 @@ function regionIn(face, frame) {
   return { loops3, loops2, edges, distance, along, holds, seam, between: frame.between };
 }
 
+// A point both surfaces cover, when they are one surface over some area: a cell
+// of `a` whose corners and middle all lie on `b`. A line of tangency fills no
+// cell, and a shared patch is found whatever either parametrization. A patch
+// narrower than a cell of both surfaces is not seen.
+function sharedPatch(a, b, boxB, near) {
+  const d = domainOf(a), steps = 2 * SKIN_CELLS, known = new Map();
+  const at = (i, j) => surfacePoint(a, d.uMin + (d.uMax - d.uMin) * i / steps, d.vMin + (d.vMax - d.vMin) * j / steps);
+  const on = (p) => p.every((x, k) => x >= boxB.lo[k] - near && x <= boxB.hi[k] + near) && closestPointOnSurface(b, p).distance <= near;
+  const corner = (i, j) => { const k = i * (steps + 1) + j; if (!known.has(k)) known.set(k, on(at(i, j))); return known.get(k); };
+  for (let i = 1; i < steps; i += 2) for (let j = 1; j < steps; j += 2) {
+    const mid = at(i, j);
+    if (on(mid) && corner(i - 1, j - 1) && corner(i + 1, j - 1) && corner(i + 1, j + 1) && corner(i - 1, j + 1)) return mid;
+  }
+  return null;
+}
+
+// What regionIn is for a flat or unrolled face, for a face taken where it
+// stands: membership by the nearest point of its surface, its outline as the
+// chords in space, each allowed its bow.
+function skinRegion(face, near) {
+  const loops3 = face.outline.map((l) => l.map((x) => x.p));
+  const name = (p) => p.map((x) => Math.round(x * 1e7)).join(), edgeName = (li, i) => [name(loops3[li][i]), name(loops3[li][(i + 1) % loops3[li].length])].sort().join('|');
+  const uses = new Map();
+  loops3.forEach((l, li) => l.forEach((_, i) => { const k = edgeName(li, i); uses.set(k, (uses.get(k) || 0) + 1); }));
+  const seam = (li, i) => uses.get(edgeName(li, i)) > 1; // passed twice, it bounds nothing
+  const bend = (l, i) => {
+    const n = l.length, a = l[(i + n - 1) % n], b = l[i % n], c = l[(i + 1) % n], x = sub(b, a), y = sub(c, b);
+    const turn = Math.atan2(length(cross(x, y)), dot(x, y));
+    return turn < 0.3 ? 2 * turn / (length(x) + length(y)) : 0;
+  };
+  const edges = [];
+  loops3.forEach((l, li) => l.forEach((a, i) => {
+    const b = l[(i + 1) % l.length], d = sub(b, a), q = dot(d, d);
+    if (!(q > 0) || seam(li, i)) return;
+    const bow = q / 8 * Math.max(bend(l, i), bend(l, i + 1));
+    edges.push({ a, d, q, bow, lo: a.map((x, k) => Math.min(x, b[k])), hi: a.map((x, k) => Math.max(x, b[k])) });
+  }));
+  const distance = (p, within = Infinity) => {
+    let best = within;
+    for (const e of edges) {
+      const reach = best + e.bow;
+      if (p.some((x, k) => x < e.lo[k] - reach || x > e.hi[k] + reach)) continue;
+      const t = Math.max(0, Math.min(1, dot(sub(p, e.a), e.d) / e.q));
+      best = Math.min(best, Math.max(0, length(sub(p, add(e.a, scale(e.d, t)))) - e.bow));
+    }
+    return best;
+  };
+  const nearest = (p) => { const c = closestPointOnSurface(face.srf, p); return c.distance <= Math.max(near, SWEEP_WELD) && faceContainsUV(face, c.u, c.v) ? c : null; };
+  const holds = (p) => !!nearest(p);
+  // holds, and not merely near a border: past the surface's own end the nearest
+  // point stays on it, and the offset then lies along the surface.
+  const covers = (p) => {
+    const c = nearest(p);
+    if (!c) return false;
+    const e = surfacePointAndPartials(face.srf, c.u, c.v), n = cross(e.su, e.sv), l = length(n), d = sub(p, e.point);
+    return !(l > 0) || length(cross(d, n)) / l <= SKIN_PAST;
+  };
+  return { loops3, srf: face.srf, seam, distance, along: (p, tol) => distance(p, tol * 2) <= tol, holds, covers };
+}
+
+// outlineOn for two faces of one curved surface: the outline of `from` is walked
+// on its own surface and cut where it enters or leaves `onto`.
+function outlineOnSkin(from, onto) {
+  const chains = [];
+  from.loops3.forEach((loop, li) => {
+    const pieces = [];
+    loop.forEach((P, i) => {
+      const Q = loop[(i + 1) % loop.length];
+      if (!(length(sub(Q, P)) > 1e-9)) return;
+      const at = (t) => {
+        if (t <= 0 || t >= 1) return t <= 0 ? P : Q;
+        const c = closestPointOnSurface(from.srf, add(P, scale(sub(Q, P), t)));
+        return surfacePoint(from.srf, c.u, c.v);
+      };
+      if (from.seam(li, i)) { pieces.push({ keep: false, a: P, b: Q }); return; }
+      const ts = [0];
+      let was = onto.holds(P);
+      for (let k = 1; k <= 4; k++) {
+        const is = onto.holds(at(k / 4));
+        if (is !== was) {
+          let lo = (k - 1) / 4, hi = k / 4;
+          // Where the outline crosses a border is found to the border itself, not
+          // to where holds gives up, or the two outlines cross at two places.
+          const test = onto.covers(at(lo)) === was && onto.covers(at(hi)) === is ? onto.covers : onto.holds;
+          for (let n = 0; n < 30; n++) { const m = (lo + hi) / 2; if (test(at(m)) === was) lo = m; else hi = m; }
+          ts.push((lo + hi) / 2);
+          was = is;
+        }
+      }
+      ts.push(1);
+      for (let k = 0; k + 1 < ts.length; k++) {
+        if ((ts[k + 1] - ts[k]) * length(sub(Q, P)) < 1e-9) continue;
+        const three = [(ts[k] + ts[k + 1]) / 2, ts[k], ts[k + 1]].map(at);
+        pieces.push({ keep: onto.holds(three[0]) && three.some((x) => !onto.along(x, SWEEP_WELD * 2)), a: three[1], b: three[2] });
+      }
+    });
+    chainsOf(pieces, chains);
+  });
+  return longEnough(chains);
+}
+
+// The kept pieces of one loop, in order round it, joined into chains.
+function chainsOf(pieces, chains) {
+  if (!pieces.length) return;
+  if (pieces.every((x) => x.keep)) { chains.push({ points: [...pieces.map((x) => x.a), pieces[0].a], closed: true }); return; }
+  const start = pieces.findIndex((x, i) => x.keep && !pieces[(i - 1 + pieces.length) % pieces.length].keep);
+  if (start < 0) return;
+  let cur = null;
+  for (let k = 0; k < pieces.length; k++) {
+    const x = pieces[(start + k) % pieces.length];
+    if (!x.keep) { cur = null; continue; }
+    if (!cur) { cur = { points: [x.a], closed: false }; chains.push(cur); }
+    cur.points.push(x.b);
+  }
+}
+const longEnough = (chains) => chains.filter((c) => { let s = 0; for (let i = 1; i < c.points.length; i++) s += length(sub(c.points[i], c.points[i - 1])); return s > SWEEP_WELD; });
+
 // The parts of `from`'s outline that lie strictly inside `onto`, as chains of
 // 3D points. A part running along `onto`'s own boundary cuts nothing; one that only
 // touches it has an end clear of it, and is kept, or a tangent circle would stay open.
@@ -341,19 +464,9 @@ function outlineOn(from, onto) {
         pieces.push({ keep: !from.seam(li, i) && onto.holds(mid) && [m, ts[k], ts[k + 1]].some((x) => onto.distance([p[0] + dx * x, p[1] + dy * x], SWEEP_WELD * 2) > SWEEP_WELD), a: at(ts[k]), b: at(ts[k + 1]) });
       }
     }
-    if (!pieces.length) return;
-    if (pieces.every((x) => x.keep)) { chains.push({ points: [...pieces.map((x) => x.a), pieces[0].a], closed: true }); return; }
-    const start = pieces.findIndex((x, i) => x.keep && !pieces[(i - 1 + pieces.length) % pieces.length].keep);
-    if (start < 0) return;
-    let cur = null;
-    for (let k = 0; k < pieces.length; k++) {
-      const x = pieces[(start + k) % pieces.length];
-      if (!x.keep) { cur = null; continue; }
-      if (!cur) { cur = { points: [x.a], closed: false }; chains.push(cur); }
-      cur.points.push(x.b);
-    }
+    chainsOf(pieces, chains);
   });
-  return chains.filter((c) => { let s = 0; for (let i = 1; i < c.points.length; i++) s += length(sub(c.points[i], c.points[i - 1])); return s > SWEEP_WELD; });
+  return longEnough(chains);
 }
 
 /**
@@ -407,7 +520,7 @@ export function outwardSense(solid, index) {
  *   contacts  [{ faceA, faceB, kind, point }], where the solids touch.
  *   flush     [{ faceA, faceB, same, flat, normal, point, onA, onB }], faces lying on
  *             each other with area in common, in one plane (`flat`) or on one
- *             cylinder: `same` when both look the same way, and whether a 3D
+ *             curved surface: `same` when both look the same way, and whether a 3D
  *             point lies within either face's outline.
  *   level     [{ faceA, faceB, normal, point }], faces in one plane, side by side.
  *   facesA/B  the faces as searched: the ones given, with outlines that agree
@@ -454,16 +567,25 @@ export function sweepFaces(solidA, solidB, opts = {}) {
   }
   const alongOutline = (key, points) => (flushOf.get(key) || []).some(({ region, frame }) => points.every((p) => region.along(frame.to(p), SWEEP_WELD * 2)));
 
-  // A curved face and its own copy, met in a solid and a duplicate of it, are known
-  // by their nets: searching them for a curve finds the whole face, slowly.
-  for (let i = 0; i < facesA.length && refusals.length < REFUSALS_SHOWN; i++) for (let j = 0; j < facesB.length; j++) {
-    if (planesA[i] || planesB[j] || (roundA[i] && roundB[j]) || !sameNet(facesA[i].srf, facesB[j].srf, planeNear)) continue;
-    refusals.push({ faceA: i, faceB: j, reason: 'two curved faces lie on each other', point: middleOf(facesA[i]), kind: 'overlap' });
-    break;
+  // Curved faces of one surface that unrolling does not serve. Searching such a
+  // pair for a curve finds the whole patch, so it is never searched.
+  for (let i = 0; i < facesA.length; i++) for (let j = 0; j < facesB.length; j++) {
+    if (planesA[i] || planesB[j] || (roundA[i] && roundB[j]) || boxGap(boxesA[i], boxesB[j]) > planeNear) continue;
+    const fa = facesA[i], fb = facesB[j];
+    const at = sharedPatch(fa.srf, fb.srf, boxesB[j], planeNear) ?? sharedPatch(fb.srf, fa.srf, boxesA[i], planeNear);
+    if (!at) continue;
+    const ra = skinRegion(fa, planeNear), rb = skinRegion(fb, planeNear);
+    for (const [key, other] of [[`a${i}`, rb], [`b${j}`, ra]]) { if (!flushOf.has(key)) flushOf.set(key, []); flushOf.get(key).push({ region: other, frame: IN_SPACE }); }
+    const normal = (srf) => { const c = closestPointOnSurface(srf, at), e = surfacePointAndPartials(srf, c.u, c.v); return cross(e.su, e.sv); };
+    flush.push({ i, j, ra, rb, frame: IN_SPACE, along: dot(normal(fa.srf), normal(fb.srf)) > 0, flat: false, skin: true });
   }
+  // Two faces that each stand, surface and trim, in the other solid too meet only
+  // as two faces of one solid do, along outlines already drawn: searching the pair
+  // for a curve there is slow and finds nothing that is kept.
+  const [twinA, twinB] = twins(solidA.faces, solidB.faces);
   // One place that cannot be cut refuses the operation, so past a few there is
   // nothing more to find.
-  const stop = refusals.length ? 0 : REFUSALS_SHOWN;
+  const stop = REFUSALS_SHOWN;
   for (let i = 0; i < facesA.length && refusals.length < stop; i++) {
     for (let j = 0; j < facesB.length && refusals.length < stop; j++) {
       const gap = boxGap(boxesA[i], boxesB[j]);
@@ -474,7 +596,7 @@ export function sweepFaces(solidA, solidB, opts = {}) {
         if (!nearest || gap < nearest.gap - 1e-9 || (gap <= nearest.gap + 1e-9 && apart < nearest.apart - 1e-9)) nearest = { gap, i, j, apart };
         continue;
       }
-      if (flush.some((f) => f.i === i && f.j === j)) continue;
+      if (twinA[i] && twinB[j] || flush.some((f) => f.i === i && f.j === j)) continue;
       pairsTried++;
       const fa = facesA[i], fb = facesB[j];
       let res;
@@ -510,11 +632,12 @@ export function sweepFaces(solidA, solidB, opts = {}) {
   const flushOut = [], level = [];
   let drawn = 0;
   for (const f of flush) {
-    const onA = outlineOn(f.rb, f.ra), onB = outlineOn(f.ra, f.rb);
-    const overlap = onA.length || onB.length || sharesArea(f.ra, f.rb);
+    const onA = (f.skin ? outlineOnSkin : outlineOn)(f.rb, f.ra), onB = (f.skin ? outlineOnSkin : outlineOn)(f.ra, f.rb);
+    const over = (region) => (p) => { const q = f.frame.to(p); return region.holds(q) && region.distance(q, SWEEP_WELD * 2) > SWEEP_WELD; };
+    const inside = (face, region) => { const p = middleOf(face); return !!p && over(region)(p); };
+    const overlap = onA.length || onB.length || (f.skin ? inside(facesA[f.i], f.rb) || inside(facesB[f.j], f.ra) : sharesArea(f.ra, f.rb));
     if (!overlap) { if (f.flat) level.push({ faceA: f.i, faceB: f.j, normal: planesA[f.i].normal, point: planesA[f.i].point }); continue; }
     const sa = outwardSense(solidA, f.i), sb = outwardSense(solidB, f.j);
-    const over = (region) => (p) => { const q = f.frame.to(p); return region.holds(q) && region.distance(q, SWEEP_WELD * 2) > SWEEP_WELD; };
     flushOut.push({ faceA: f.i, faceB: f.j, same: sa && sb ? (sa * sb > 0) === f.along : null, flat: f.flat, normal: planesA[f.i]?.normal ?? null, point: planesA[f.i]?.point ?? null, onA: over(f.ra), onB: over(f.rb) });
     for (const [chains, side, face] of [[onA, 'A', facesA[f.i]], [onB, 'B', facesB[f.j]]]) {
       for (const c of chains) {
@@ -530,6 +653,13 @@ export function sweepFaces(solidA, solidB, opts = {}) {
     curves: runs, refusals, contacts, flush: flushOut, level, facesA, facesB, ready, proven: proven && !refusals.length,
     nearest, close, stats: { pairsTried, pairsMet, pairsSkipped, curveCount: runs.length },
   };
+}
+
+// Which faces of each list are in the other exactly: surface and trim.
+function twins(a, b) {
+  const key = ({ srf, trimLoop, trimHoles }) => JSON.stringify([srf.degU, srf.degV, srf.knotsU, srf.knotsV, srf.ctrlNet, trimLoop ?? null, trimHoles?.length ? trimHoles : null]);
+  const ka = a.map(key), kb = b.map(key), inA = new Set(ka), inB = new Set(kb);
+  return [ka.map((k) => inB.has(k)), kb.map((k) => inA.has(k))];
 }
 
 // The stretches of a run that leave the outlines of the faces flush with it, each
@@ -569,11 +699,6 @@ function sharp(a, p, b) {
   return l > 0 && dot(x, y) / l < 0.92;
 }
 
-function sameNet(a, b, plane) {
-  const p = a.ctrlNet, q = b.ctrlNet;
-  return p.length === q.length && p[0].length === q[0].length && a.degU === b.degU && a.degV === b.degV
-    && p.every((r, i) => r.every((x, j) => [0, 1, 2].every((k) => Math.abs(x[k] - q[i][j][k]) <= plane)));
-}
 function middleOf(face) {
   const uv = representativeInteriorPoint(face.trimLoop ?? trivialTrimLoop(face.srf), face.trimHoles ?? []);
   return uv ? surfacePoint(face.srf, uv[0], uv[1]) : null;

@@ -24,8 +24,8 @@ import { buildBrepSolid, brepVerdict } from './brepbuild.mjs';
 import { classifyPointInSolid } from './classify.mjs';
 import { faceFlux, surfaceCylinder, surfacePlane } from './faceflux.mjs';
 import { representativeInteriorPoint } from './facesplit.mjs';
-import { cutSolids, nodeLoopsOf, outlineSolid, orientFaces, wholeFragments, simpleNodeLoops } from './solidcut.mjs';
-import { DOCUMENT_TOLERANCE, modelUnit, weldReach, framePoint, scaleSurface, frameSolid, unframeFaces, unframeBrep, unframeEdges } from './modelframe.mjs';
+import { bringTogether, cutSolids, nodeLoopsOf, outlineSolid, orientFaces, wholeFragments, simpleNodeLoops } from './solidcut.mjs';
+import { DOCUMENT_TOLERANCE, modelUnit, modelShift, weldReach, framePoint, scaleSurface, frameSolid, unframeFaces, unframeBrep, unframeEdges } from './modelframe.mjs';
 import { sweepFaces, outwardSense, solidMemo, faceContainsUV, faceHolder, faceBox, boxGap, SWEEP_FLUSH } from './solidsweep.mjs';
 import { surfacePoint, surfacePointAndPartials, closestPointOnSurface } from './surface.mjs';
 import { pointInUVPolygon, signedArea2D, uvLoopClassifier } from './trim.mjs';
@@ -236,7 +236,9 @@ function joinFlush(kept, sweep, nodes, size) {
   }
   const out = rest;
   let next = 0;
+  const spread = (fr) => { const l = fr.outerIds.map((x) => P[x]); let n = [0, 0, 0]; for (let i = 1; i + 1 < l.length; i++) n = add(n, cross(sub(l[i], l[0]), sub(l[i + 1], l[0]))); return length(n); };
   for (const j of joined) {
+    const source = j.mine.map((fr) => ({ side: fr.side, faceIndex: fr.faceIndex, size: spread(fr) })).sort((a, b) => b.size - a.size).map(({ side, faceIndex }) => ({ side, faceIndex }));
     const loops = j.loops.map((l) => l.filter((x) => !straight.has(x)));
     const points = loops.map((l) => l.map((x) => P[x]));
     let n = [0, 0, 0], long = null, best = 0;
@@ -250,7 +252,7 @@ function joinFlush(kept, sweep, nodes, size) {
     for (const i of outers) {
       const holes = flat.map((l, k) => k).filter((k) => areas[k] < 0 && pointInUVPolygon(flat[i], flat[k][0][0], flat[k][0][1]) === 'inside'
         && !outers.some((o) => o !== i && areas[o] < areas[i] && pointInUVPolygon(flat[o], flat[k][0][0], flat[k][0][1]) === 'inside'));
-      const fr = { ...flatFragment(flat[i], holes.map((k) => flat[k]), e1, e2, normal, level), side: 'joined', faceIndex: next++, sense: 1, outerIds: loops[i], holeIds: holes.map((k) => loops[k]) };
+      const fr = { ...flatFragment(flat[i], holes.map((k) => flat[k]), e1, e2, normal, level), side: 'joined', faceIndex: next++, from: source, sense: 1, outerIds: loops[i], holeIds: holes.map((k) => loops[k]) };
       const ids = new Map();
       [fr.outer, ...fr.holes].forEach((l, li) => l.forEach((q, m) => ids.set(q, (li ? fr.holeIds[li - 1] : fr.outerIds)[m])));
       fr.pieces = nodeLoopsOf(fr, (q) => ids.get(q) ?? nodes.at(surfacePoint(fr.srf, q[0], q[1])));
@@ -328,13 +330,182 @@ function flatFragment(outer, holes, e1, e2, normal, level) {
 
 // ---- The whole operation
 
+// The point a flux is summed about, taken from the body itself: the middle of the
+// control nets. A flat face with a curve for an outline holds it as a polyline, and
+// the sliver between the two lies in the face's plane, so about a point of that
+// plane it counts for nothing. Where one point lies on every such plane, the middle
+// is moved onto it.
+function measuringPoint(fragments) {
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const f of fragments) for (const row of f.srf.ctrlNet) for (const p of row) for (let k = 0; k < 3; k++) { if (p[k] < lo[k]) lo[k] = p[k]; if (p[k] > hi[k]) hi[k] = p[k]; }
+  const mid = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2);
+  const A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], rhs = [0, 0, 0], planes = [];
+  let total = 0;
+  for (const f of fragments) {
+    const long = [f.outer ?? [], ...(f.holes || [])].reduce((n, l) => n + (l.length > 8 ? l.length : 0), 0);
+    const plane = long && surfacePlane(f.srf);
+    if (!plane) continue;
+    const n = plane.normal, h = dot(n, sub(plane.point, mid));
+    for (let i = 0; i < 3; i++) { rhs[i] += long * n[i] * h; for (let j = 0; j < 3; j++) A[i][j] += long * n[i] * n[j]; }
+    total += long;
+    planes.push({ n, h });
+  }
+  if (!total) return mid;
+  for (let i = 0; i < 3; i++) A[i][i] += 1e-9 * total;
+  const det = (m) => dot(m[0], cross(m[1], m[2])), D = det(A);
+  // A is symmetric, so its rows stand for its columns.
+  const step = [0, 1, 2].map((k) => det(A.map((row, i) => (i === k ? rhs : row))) / D);
+  const off = 1e-6 * Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+  const inside = step.every((d, k) => Math.abs(d) <= (hi[k] - lo[k]) / 2 + off);
+  return inside && planes.every(({ n, h }) => Math.abs(dot(n, step) - h) <= off) ? mid.map((x, k) => x + step[k]) : mid;
+}
+
+// The fragments moved so that their measuring point is the origin.
+function aboutTheBody(fragments) {
+  const c = measuringPoint(fragments), moved = new Map();
+  return fragments.map((f) => {
+    let srf = moved.get(f.srf);
+    if (!srf) moved.set(f.srf, srf = { ...f.srf, ctrlNet: f.srf.ctrlNet.map((row) => row.map((p) => [p[0] - c[0], p[1] - c[1], p[2] - c[2], ...p.slice(3)])) });
+    return { ...f, srf };
+  });
+}
+
+// ---- The rim two faces share, measured once
+//
+// A flat face is measured on the chords of its outline, a curved one on the image
+// of straight steps in (u,v), and neither is the curve the two share: the slivers
+// between are volume that is counted by no face, or by two. Every step two faces
+// share is given the one point of both surfaces beside its middle. The curved face
+// takes it into its outline; the flat one adds the parabola through it.
+
+const RIM_PAIR = 2e-3;  // of a step's own length: how far apart two faces' copies of one corner may lie
+const RIM_BOW = 0.25;   // of a step's own length: a middle further off it than this is another edge's
+const RIM_ROUNDS = 6;   // alternating projections onto the two surfaces
+const RIM_STRAY = 2e-3; // of a step's own length: a middle further from the face's own is found by quarters
+
+// Gauss-Newton towards the point of the surface nearest `p`, from (u,v).
+function nearestFrom(srf, u, v, p) {
+  const U = srf.knotsU, V = srf.knotsV;
+  for (let i = 0; i < 3; i++) {
+    const e = surfacePointAndPartials(srf, u, v), r = sub(p, e.point);
+    const a = dot(e.su, e.su), b = dot(e.su, e.sv), c = dot(e.sv, e.sv), x = dot(e.su, r), y = dot(e.sv, r), D = a * c - b * b;
+    if (!(D > 1e-12 * a * c)) break;
+    u = Math.max(U[0], Math.min(U[U.length - 1], u + (c * x - b * y) / D));
+    v = Math.max(V[0], Math.min(V[V.length - 1], v + (a * y - b * x) / D));
+  }
+  return [u, v];
+}
+
+// The point of both faces' surfaces beside `m`, or null.
+function onBoth(one, two, m, chord) {
+  let p = m;
+  for (let i = 0; i < RIM_ROUNDS; i++) {
+    const was = p;
+    for (const side of [one, two]) {
+      if (side.plane) p = sub(p, scale(side.plane.normal, dot(sub(p, side.plane.point), side.plane.normal)));
+      else { side.uv = nearestFrom(side.srf, side.uv[0], side.uv[1], p); p = surfacePoint(side.srf, side.uv[0], side.uv[1]); }
+    }
+    if (length(sub(p, was)) <= chord * 1e-9) break;
+  }
+  return p;
+}
+
+// { loops: each fragment's loops with the shared points in them, extra: each
+// flat fragment's added area along its normal }.
+function sharedRims(fragments) {
+  const flat = fragments.map((f) => {
+    const plane = surfacePlane(f.srf);
+    return plane && (f.srf.degU === 1 || f.outer) && (f.srf.degV === 1 || f.outer) ? plane : null;
+  });
+  const loops = fragments.map((f) => [f.outer, ...(f.holes || [])]), extra = fragments.map(() => 0);
+  if (flat.every(Boolean)) return { loops, extra };
+  const steps = [];
+  fragments.forEach((f, i) => loops[i].forEach((uv, li) => {
+    if (!uv || uv.length < 3) return;
+    const at = uv.map((q) => surfacePoint(f.srf, q[0], q[1]));
+    // as `faceFlux` turns it: the outline with the surface's normal, a hole against
+    const turn = (signedArea2D(uv) > 0) === (li === 0) ? 1 : -1;
+    uv.forEach((q, k) => {
+      const n = (k + 1) % uv.length, len = length(sub(at[n], at[k]));
+      if (len > 0) steps.push({ i, li, k, a: q, b: uv[n], P: at[k], Q: at[n], len, turn, x: Math.min(at[k][0], at[n][0]) });
+    });
+  }));
+  steps.sort((s, t) => s.x - t.x);
+  const added = new Map();
+  for (let j = 0; j < steps.length; j++) {
+    const s = steps[j];
+    if (s.done) continue;
+    const reach = s.len * RIM_PAIR;
+    let best = null, far = reach, way = 0;
+    for (let k = j + 1; k < steps.length && steps[k].x - s.x <= reach; k++) {
+      const t = steps[k];
+      if (t.done || t.i === s.i) continue;
+      for (const [w, p, q] of [[1, t.P, t.Q], [-1, t.Q, t.P]]) {
+        const d = Math.max(length(sub(s.P, p)), length(sub(s.Q, q)));
+        if (d <= far) { far = d; best = t; way = w; }
+      }
+    }
+    if (!best) continue;
+    s.done = best.done = true;
+    if (flat[s.i] && flat[best.i]) continue;
+    const sides = [s, best].map((x) => ({ x, plane: flat[x.i], srf: fragments[x.i].srf, uv: [(x.a[0] + x.b[0]) / 2, (x.a[1] + x.b[1]) / 2] }));
+    const from = sides.find((x) => !x.plane), image = surfacePoint(from.srf, from.uv[0], from.uv[1]);
+    const chordMid = scale(add(s.P, s.Q), 0.5), m = onBoth(sides[0], sides[1], image, s.len);
+    if (!(length(sub(m, chordMid)) <= s.len * RIM_BOW)) continue;
+    // Where the curved face's own steps stray from the shared curve, the quarters too.
+    const quarters = length(sub(m, image)) > s.len * RIM_STRAY;
+    const rim = quarters ? [null, m, null] : [m];
+    if (quarters) for (const [k, t] of [[0, 0.25], [2, 0.75]]) {
+      const at = sides.map((side) => {
+        const x = side.x, w = side === sides[0] || way > 0 ? t : 1 - t;
+        return { ...side, uv: [x.a[0] + (x.b[0] - x.a[0]) * w, x.a[1] + (x.b[1] - x.a[1]) * w] };
+      });
+      const one = at.find((x) => !x.plane);
+      rim[k] = onBoth(at[0], at[1], surfacePoint(one.srf, one.uv[0], one.uv[1]), s.len);
+    }
+    for (const side of sides) {
+      const x = side.x, own = x === s || way > 0 ? rim : rim.slice().reverse();
+      if (side.plane) {
+        // the polygon through the points, carried on to its parabolas
+        const area = (pts) => pts.reduce((sum, p, k) => (k ? sum + dot(cross(sub(pts[k - 1], x.P), sub(p, x.P)), side.plane.normal) / 2 : sum), 0);
+        const all = [x.P, ...own, x.Q], half = all.filter((_, k) => k % 2 === 0);
+        // the area between the path through them and the chord, as the outline turns
+        extra[x.i] += x.turn * (area(all) + (area(all) - area(half)) / 3);
+      } else {
+        const uvs = own.map((p, k) => {
+          const t = (k + 1) / (own.length + 1);
+          return nearestFrom(side.srf, x.a[0] + (x.b[0] - x.a[0]) * t, x.a[1] + (x.b[1] - x.a[1]) * t, p);
+        });
+        if (uvs.some((uv, k) => !(length(sub(surfacePoint(side.srf, uv[0], uv[1]), own[k])) <= s.len * RIM_PAIR))) continue;
+        const key = `${x.i}|${x.li}`;
+        if (!added.has(key)) added.set(key, new Map());
+        added.get(key).set(x.k, uvs);
+      }
+    }
+  }
+  for (const [key, at] of added) {
+    const [i, li] = key.split('|').map(Number);
+    loops[i][li] = loops[i][li].flatMap((q, k) => (at.has(k) ? [q, ...at.get(k)] : [q]));
+  }
+  return { loops, extra, flat };
+}
+
 // Exact volume of the kept faces, and how far from closed they are in space.
+// Summed about a point of the body: trimmed outlines close only to the accuracy of
+// their polylines, and a flux summed about a far origin counts that gap times the
+// distance.
 export function measureKept(fragments) {
   let volume = 0, area = 0, vector = [0, 0, 0];
-  for (const f of fragments) {
-    const x = faceFlux(f.srf, f.outer, f.holes || []);
-    volume += f.sense * x.volume; area += length(x.vector); vector = add(vector, scale(x.vector, f.sense));
-  }
+  const about = aboutTheBody(fragments), rims = sharedRims(about);
+  about.forEach((f, i) => {
+    const [outer, ...holes] = rims.loops[i];
+    let { volume: v, vector: n } = faceFlux(f.srf, outer, holes);
+    if (rims.extra[i]) {
+      const { point, normal } = rims.flat[i];
+      v += dot(point, normal) * rims.extra[i] / 3; n = add(n, scale(normal, rims.extra[i]));
+    }
+    volume += f.sense * v; area += length(n); vector = add(vector, scale(n, f.sense));
+  });
   // A face closed on itself adds nothing to `area`; the volume gives its size.
   area += Math.abs(volume) ** (2 / 3);
   return { volume, open: area > 0 ? length(vector) / area : 0 };
@@ -355,6 +526,16 @@ function heldWithin(fragments, points) {
     uv.forEach((q, i) => { far = Math.max(far, length(sub(surfacePoint(f.srf, q[0], q[1]), points[ids[i]]))); });
   });
   return far;
+}
+
+// Each place a face's surface stands further than `over` from the corner it names.
+function cornersOver(fragments, points, over) {
+  const far = new Map();
+  for (const f of fragments) [f.outer, ...f.holes].forEach((uv, li) => {
+    const ids = li ? f.holeIds[li - 1] : f.outerIds;
+    uv.forEach((q, i) => { const gap = length(sub(surfacePoint(f.srf, q[0], q[1]), points[ids[i]])); if (gap > over && gap > (far.get(ids[i]) ?? 0)) far.set(ids[i], gap); });
+  });
+  return [...far].map(([id, gap]) => ({ p: points[id].slice(0, 3), gap }));
 }
 
 // The kept fragments as one solid. Their node loops are wound already, so faces
@@ -475,6 +656,15 @@ const ALONG = [0.5, 0.25, 0.75, 0.05, 0.95]; // where along a round wall its lin
 const SAME_PLACE = 1e-9; // a smaller move than this is the arithmetic's, not the model's
 
 const loopsOf = (f) => [f.trimLoop ?? domainCorners(f.srf), ...(f.trimHoles ?? [])];
+
+// Whether every fragment lies within the tolerance of one flat one's plane.
+function withinSkin(fragments, nodes) {
+  const at = fragments.flatMap((f) => [...probesOf(f), ...f.outer].map((q) => surfacePoint(f.srf, q[0], q[1])));
+  return fragments.some((f) => {
+    const plane = surfacePlane(f.srf);
+    return plane && at.every((p) => Math.abs(dot(sub(p, plane.point), plane.normal)) <= nodes.most);
+  });
+}
 
 // Whether the face itself, not only its surface, comes within `near` of `p`.
 function faceReaches(face, p, near) {
@@ -616,20 +806,20 @@ const givenReach = (flush, unit) => (flush == null ? undefined : weldReach(flush
  * them. Kept by `solidBoolean` as `opts.sweep` and by `nearestApproach`.
  */
 export function sweepSolids(solidA, solidB, opts = {}) {
-  const unit = modelUnit(solidA, solidB);
+  const unit = modelUnit(solidA, solidB), from = modelShift(solidA, solidB);
   const weld = weldReach(opts.flush, unit);
-  if (unit === 1) return sweepFaces(solidA, solidB, { ...opts, weld });
-  const a = frameSolid(solidA, unit), b = frameSolid(solidB, unit);
+  if (unit === 1 && !from) return sweepFaces(solidA, solidB, { ...opts, weld });
+  const a = frameSolid(solidA, unit, from), b = frameSolid(solidB, unit, from);
   const raw = sweepFaces(a.solid, b.solid, { ...opts, weld, plane: planeReach(opts.flush, unit), ...(opts.dedupeTolerance == null ? {} : { dedupeTolerance: opts.dedupeTolerance / unit }) });
-  const out = (p) => framePoint(p, unit), placed = (x) => ({ ...x, point: out(x.point) });
+  const out = (p) => framePoint(p, unit, from), into = (p) => framePoint(from ? sub(p, from) : p, 1 / unit), placed = (x) => ({ ...x, point: out(x.point) });
   return {
-    ...raw, unit, raw,
+    ...raw, unit, from, raw,
     curves: raw.curves.map((c) => ({ ...c, chain: c.chain.map(out), samples: c.samples.map(placed) })),
     refusals: raw.refusals.map(placed),
     contacts: raw.contacts.map((c) => ({ ...c, point: out(c.point), ...(c.gap == null ? {} : { gap: c.gap * unit }) })),
-    flush: raw.flush.map((f) => ({ ...f, point: out(f.point), onA: (p) => f.onA(framePoint(p, 1 / unit)), onB: (p) => f.onB(framePoint(p, 1 / unit)) })),
+    flush: raw.flush.map((f) => ({ ...f, point: out(f.point), onA: (p) => f.onA(into(p)), onB: (p) => f.onB(into(p)) })),
     level: raw.level.map(placed),
-    facesA: unframeFaces(raw.facesA, unit, a.homes), facesB: unframeFaces(raw.facesB, unit, b.homes),
+    facesA: unframeFaces(raw.facesA, unit, a.homes, from), facesB: unframeFaces(raw.facesB, unit, b.homes, from),
   };
 }
 
@@ -649,6 +839,8 @@ export function sweepSolids(solidA, solidB, opts = {}) {
  *                     moved. Where the two as moved only touch, stand apart or hold
  *                     one another, that is the answer; where they cannot be solved
  *                     for another reason, they are solved as given.
+ * `opts.apart`        a union of two that stand clear of each other is answered
+ *                     with both bodies (two `lumps`) and not refused.
  *
  * On success: { ok, solid, fragments, points, lumps, loopOwner, stats, verdict, keptCount,
  * volume, curveCount, loopSearchProven }. `fragments` are the faces of the answer
@@ -658,33 +850,37 @@ export function sweepSolids(solidA, solidB, opts = {}) {
  * separate body, a cavity's with the body round it; `volume` is measured on the
  * trimmed surfaces.
  *
+ * A difference of one shape and itself is answered with nothing: { ok: true,
+ * empty: true, fragments: [], volume: 0, solid: null, place: { kind: 'same' } }.
+ *
  * On refusal: { ok: false, reason, place }. `place` is null or
  *   { kind, points: [[x,y,z]...], edges: [[[x,y,z],[x,y,z]]...], faceA, faceB }
  * in the operands' own space: `kind` is 'march' | 'overlap' | 'search' |
- * 'side' | 'sew' | 'open' | 'touch' | 'apart' | 'inside' | 'same' (a difference
- * that leaves nothing: the first lies in the second, or they are one shape),
+ * 'side' | 'sew' | 'open' | 'touch' | 'apart' | 'inside' (a difference that
+ * leaves nothing because the first lies in the second),
  * `points` where it failed, `edges` the
  * boundary edges left without a partner, `faceA`/`faceB` indices into the two
  * face lists where one is known.
  */
 export function solidBoolean(solidA, solidB, operation, opts = {}) {
-  const unit = modelUnit(solidA, solidB), flush = opts.flush ?? DOCUMENT_TOLERANCE;
+  const unit = modelUnit(solidA, solidB), from = modelShift(solidA, solidB), flush = opts.flush ?? DOCUMENT_TOLERANCE;
   const weld = weldReach(flush, unit);
-  if (unit === 1) return booleanInFrame(solidA, solidB, operation, { ...opts, flush, weld });
-  const a = frameSolid(solidA, unit), b = frameSolid(solidB, unit);
+  if (unit === 1 && !from) return booleanInFrame(solidA, solidB, operation, { ...opts, flush, weld });
+  const a = frameSolid(solidA, unit, from), b = frameSolid(solidB, unit, from);
   const r = booleanInFrame(a.solid, b.solid, operation, { ...opts, weld, flush: flush / unit, plane: planeReach(flush, unit), sweep: opts.sweep?.raw, ...(opts.dedupeTolerance == null ? {} : { dedupeTolerance: opts.dedupeTolerance / unit }) });
-  const out = (p) => framePoint(p, unit);
+  const out = (p) => framePoint(p, unit, from);
   if (!r.ok) {
     return {
       ...r,
-      place: r.place && { ...r.place, points: r.place.points.map(out), edges: unframeEdges(r.place.edges, unit) },
+      place: r.place && { ...r.place, points: r.place.points.map(out), edges: unframeEdges(r.place.edges, unit, from) },
       ...(r.closestApproach == null ? {} : { closestApproach: r.closestApproach * unit, reason: r.reason.replace(`${r.closestApproach.toPrecision(3)}mm`, `${(r.closestApproach * unit).toPrecision(3)}mm`) }),
-      ...(r.nakedEdgePoints ? { nakedEdgePoints: unframeEdges(r.nakedEdgePoints, unit) } : {}),
+      ...(r.nakedEdgePoints ? { nakedEdgePoints: unframeEdges(r.nakedEdgePoints, unit, from) } : {}),
       ...(r.nudged == null ? {} : { nudged: r.nudged * unit }),
     };
   }
+  if (r.empty) return { ...r, ...(r.nudged == null ? {} : { nudged: r.nudged * unit }) };
   return {
-    ...r, solid: unframeBrep(r.solid, unit), fragments: unframeFaces(r.fragments, unit, a.homes, b.homes), points: r.points.map(out), volume: r.volume * unit ** 3, maxWeld: r.maxWeld * unit,
+    ...r, solid: unframeBrep(r.solid, unit, from), fragments: unframeFaces(r.fragments, unit, [a.homes, b.homes], from), points: r.points.map(out), volume: r.volume * unit ** 3, maxWeld: r.maxWeld * unit,
     ...(r.nudged == null ? {} : { nudged: r.nudged * unit }),
   };
 }
@@ -716,19 +912,19 @@ function saysHowTheyStand(r, near) {
 // that leaves it, and a curve's end allowed the healing of the rim it stops at. Both
 // are judged by the same closure and volume.
 function solved(solidA, solidB, operation, sweep, opts) {
-  const r = solveBoolean(solidA, solidB, operation, sweep);
+  const r = solveBoolean(solidA, solidB, operation, sweep, opts.apart);
   if (r.ok || !['side', 'sew'].includes(r.place.kind)) return r;
   if (!sweep.second) { sweep.second = sweepFaces(solidA, solidB, { ...opts, partial: true }); sweep.second.ready.rim = RIM_REACH; }
-  const again = solveBoolean(solidA, solidB, operation, sweep.second);
+  const again = solveBoolean(solidA, solidB, operation, sweep.second, opts.apart);
   if (again.ok || !(sweep.ready.a.keeps || sweep.ready.b.keeps)) return again.ok ? again : r;
   // An edge kept as its two faces share it runs a hair off one of them, and a cut that
   // close leaves a sliver between: once more with every edge on its own surface.
   if (!sweep.follow) { sweep.follow = sweepFaces(solidA, solidB, { ...opts, partial: true, follow: true }); sweep.follow.ready.rim = RIM_REACH; }
-  const own = solveBoolean(solidA, solidB, operation, sweep.follow);
+  const own = solveBoolean(solidA, solidB, operation, sweep.follow, opts.apart);
   return own.ok ? own : r;
 }
 
-function solveBoolean(solidA, solidB, operation, sweep) {
+function solveBoolean(solidA, solidB, operation, sweep, apart = false) {
   const place = (kind, o = {}) => ({ kind, points: [], edges: [], faceA: null, faceB: null, ...o });
   const refuse = (reason, at, extra = {}) => ({ ok: false, reason, place: at, curveCount: sweep.curves.length, ...extra });
 
@@ -736,9 +932,12 @@ function solveBoolean(solidA, solidB, operation, sweep) {
   // solids to be intersected share surface and no volume.
   function nothingLeft() {
     if (operation === 'difference') {
-      return regions.b.has('outside')
-        ? refuse('the first lies wholly inside the second, so nothing would be left; pick them the other way round', place('inside'))
-        : refuse('both are the same shape, so nothing would be left; move one', place('same'));
+      if (regions.b.has('outside')) return refuse('the first lies wholly inside the second, so nothing would be left; pick them the other way round', place('inside'));
+      // A shape less itself is answered: nothing.
+      return {
+        ok: true, empty: true, reason: 'both are the same shape, so nothing is left', place: place('same'),
+        solid: null, fragments: [], lumps: [], loopOwner: [], stats: null, verdict: null, points: [], maxWeld: 0, keptCount: 0, volume: 0, curveCount: sweep.curves.length, loopSearchProven: sweep.proven,
+      };
     }
     const near = nearestApproach(sweep), flat = sweep.flush[0];
     const points = near.points.length ? near.points : sweep.flush.map((f) => f.point).filter(Boolean);
@@ -758,7 +957,7 @@ function solveBoolean(solidA, solidB, operation, sweep) {
     const a = clear ?? whole(solidA, solidB), b = clear ?? whole(solidB, solidA);
     const bad = [...a, ...b].find((x) => x.straddles || !x.region);
     if (bad) return refuse(`no curve was found between them, yet ${bad.reason}`, place('side', { points: bad.point ? [bad.point] : [] }));
-    if (a.every((x) => x.region === 'outside') && b.every((x) => x.region === 'outside')) {
+    if (a.every((x) => x.region === 'outside') && b.every((x) => x.region === 'outside') && !(operation === 'union' && apart)) {
       const near = approachInFrame(sweep);
       const at = place(sweep.contacts.length ? 'touch' : 'apart', { points: near.points, faceA: near.faceA ?? null, faceB: near.faceB ?? null });
       return refuse(sweep.contacts.length ? 'they only touch; nothing overlaps' : `no shared intersection — they are apart${near.distance != null ? ` by ${near.distance.toPrecision(3)}mm` : ''} and have to overlap`, at, { closestApproach: near.distance });
@@ -810,6 +1009,8 @@ function solveBoolean(solidA, solidB, operation, sweep) {
   const held = heldWithin(fragments, cut.nodes.points);
   if (!(held <= cut.nodes.most * (1 + 1e-9))) return refuse('the kept faces only meet across more than the document tolerance', place('sew'), { stats: built.res.stats });
   const m = measureKept(fragments);
+  // Two that share no more than a skin under the tolerance only touch.
+  if (operation === 'intersect' && !(m.open <= OPEN_LIMIT && m.volume > 0) && withinSkin(fragments, cut.nodes)) return nothingLeft();
   if (!(m.open <= OPEN_LIMIT) || !(m.volume > 0)) {
     return refuse('the kept faces join at their edges but do not enclose one space', place('sew'), { stats: built.res.stats });
   }
@@ -831,14 +1032,73 @@ export function closeFaces(list, out = null, opts = {}) {
   return unframeSewn(closeInFrame(f.solid.faces, unit === 1 ? out : null, weldReach(opts.flush, unit)), unit, f.homes);
 }
 
+/**
+ * A solid as a Boolean takes it from a file. Where its outlines do not sew as they
+ * stand but do once brought together (sewSolid's `mend`), each face carries the
+ * brought-together outline; otherwise the solid comes back as it was.
+ */
+export function mendedOperand(solid, flush) {
+  const unit = modelUnit(solid), f = frameSolid(solid, unit), most = givenReach(flush, unit);
+  if (most == null || sewInFrame(f.solid, most).ok) return solid;
+  const mended = bringTogether(f.solid.faces, MEND_REACH * most, most);
+  if (!mended || !sewInFrame({ ...f.solid, faces: mended }, most).ok) return solid;
+  return { ...solid, faces: solid.faces.map((face, i) => ({ ...face, trimLoop: mended[i].trimLoop, trimHoles: mended[i].trimHoles })) };
+}
+
 export function bodyVolume(solid, opts = {}) {
   const unit = modelUnit(solid), r = volumeInFrame(frameSolid(solid, unit).solid, { ...opts, weld: givenReach(opts.flush, unit) });
   return r.volume == null ? r : { ...r, volume: r.volume * unit ** 3 };
 }
 
+/** How many tolerances off a file's outlines may stop and still be brought to the edge. */
+export const MEND_REACH = 10;
+/** The widest gap, in tolerances, an edge may be sewn across. */
+export const TOLERANT_REACH = 5;
+const lengthWords = (x) => String(+x.toPrecision(2));
+function sizeOf(solid) {
+  const all = solid.faces.flatMap((f) => f.srf.ctrlNet.flat());
+  return Math.hypot(...[0, 1, 2].map((k) => all.reduce((m, p) => Math.max(m, p[k]), -Infinity) - all.reduce((m, p) => Math.min(m, p[k]), Infinity)));
+}
+
+/**
+ * Sewn with no two places further apart than `opts.flush` made one. With
+ * `opts.mend`, outlines that do not close are first brought together along their
+ * surfaces, from up to MEND_REACH times `flush`; `mended` says that was needed.
+ * With `opts.tolerant`, what still stays open is sewn across the smallest step of
+ * 2 or TOLERANT_REACH times `flush` that closes it, and `gaps` ({ over, widest, at:
+ * [{ p, gap }] }) lists where that left a face further than `flush` from its edge. Edges further apart
+ * than TOLERANT_REACH times `flush` stay open; the refusal then carries `gap`.
+ */
 export function sewSolid(solid, opts = {}) {
-  const unit = modelUnit(solid), f = frameSolid(solid, unit);
-  return unframeSewn(sewInFrame(f.solid, givenReach(opts.flush, unit)), unit, f.homes);
+  const unit = modelUnit(solid), f = frameSolid(solid, unit), most = givenReach(opts.flush, unit);
+  let r = sewInFrame(f.solid, most), mended = null;
+  if (!r.ok && opts.mend && most != null) {
+    mended = bringTogether(f.solid.faces, MEND_REACH * most, most);
+    const again = mended && sewInFrame({ ...f.solid, faces: mended }, most);
+    if (again?.ok) r = { ...again, mended: true };
+  }
+  if (!r.ok && opts.tolerant && most != null) {
+    // The widest step first: what it cannot close, a narrower one cannot either.
+    const at = (k) => {
+      for (const faces of [f.solid.faces, mended]) {
+        const wide = faces && sewInFrame({ ...f.solid, faces }, k * most * (1 + 1e-9), most);
+        if (wide?.ok) return { ...wide, tolerant: k, mended: faces === mended };
+        if (wide?.out && faces === f.solid.faces) widest = wide;
+      }
+      return null;
+    };
+    let widest = null;
+    const top = at(TOLERANT_REACH);
+    if (top) r = at(2) ?? top;
+    else {
+      const gap = widest ? openGap(widest.out, sizeOf(f.solid)) * unit : 0;
+      if (gap > TOLERANT_REACH * opts.flush) r = { ...r, gap, reason: `edges ${lengthWords(gap)} mm apart; the file's tolerance is ${lengthWords(opts.flush)}` };
+    }
+  }
+  const { out: _, ...sewn } = r;
+  const out = unframeSewn(sewn, unit, f.homes);
+  if (out.gaps) out.gaps = { over: out.gaps.over * unit, widest: out.gaps.widest * unit, at: out.gaps.at.map((g) => ({ p: framePoint(g.p, unit), gap: g.gap * unit })) };
+  return out;
 }
 
 export function outlineBody(solid, opts = {}) {
@@ -859,7 +1119,7 @@ export function outlineBody(solid, opts = {}) {
 export function nearestApproach(sweep) {
   if (!sweep.raw) return approachInFrame(sweep);
   const r = approachInFrame(sweep.raw);
-  return { ...r, distance: r.distance == null ? r.distance : r.distance * sweep.unit, points: r.points.map((p) => framePoint(p, sweep.unit)) };
+  return { ...r, distance: r.distance == null ? r.distance : r.distance * sweep.unit, points: r.points.map((p) => framePoint(p, sweep.unit, sweep.from)) };
 }
 
 /**
@@ -867,7 +1127,7 @@ export function nearestApproach(sweep) {
  * holes, sense }] with `outer` null for a whole surface, and `out` their outlines
  * when the caller has them by node. The same proof as a boolean's answer.
  */
-export function closeInFrame(list, out = null, most) {
+export function closeInFrame(list, out = null, most, over = null) {
   if (!out) out = outlineSolid({ faces: list.map((f) => ({ srf: f.srf, trimLoop: f.outer ?? null, trimHoles: f.holes || [] })) });
   if (out.naked.length) return { ok: false, reason: `${out.naked.length} edges have a face on one side only`, edges: out.naked };
   const cut = wholeFragments(out);
@@ -878,7 +1138,7 @@ export function closeInFrame(list, out = null, most) {
   if (!(held <= out.nodes.most * (1 + 1e-9))) return { ok: false, reason: 'the faces only meet across more than the document tolerance' };
   const m = measureKept(fragments);
   if (!(m.open <= OPEN_LIMIT) || !(m.volume > 0)) return { ok: false, reason: 'the faces join at their edges but do not enclose one space' };
-  return { ok: true, solid: built.res.solid, fragments, loopOwner: built.loopOwner, stats: built.res.stats, verdict: brepVerdict(built.res), volume: m.volume, maxWeld: Math.max(out.nodes.applied, held) };
+  return { ok: true, solid: built.res.solid, fragments, loopOwner: built.loopOwner, stats: built.res.stats, verdict: brepVerdict(built.res), volume: m.volume, maxWeld: Math.max(out.nodes.applied, held), ...(over == null ? {} : { gaps: { over, widest: Math.max(out.nodes.applied, held), at: cornersOver(fragments, out.nodes.points, over) } }) };
 }
 
 /**
@@ -898,13 +1158,30 @@ function volumeInFrame(solid, opts) {
   return { volume };
 }
 
+// The widest distance between an open edge and the open edge of another face that
+// runs beside it; 0 where the open edges have no such mate (a face is missing).
+function openGap(out, size) {
+  const open = out.naked.map((n) => { const [a, b] = n, d = sub(b, a), l = length(d); return l > 0 ? { f: n.face, a, d, l, mid: add(a, scale(d, 0.5)) } : null; }).filter(Boolean);
+  let worst = 0;
+  for (const s of open) {
+    let near = Infinity;
+    for (const t of open) {
+      if (t.f === s.f || Math.abs(dot(s.d, t.d)) < 0.9 * s.l * t.l) continue;
+      const u = Math.max(0, Math.min(1, dot(sub(s.mid, t.a), t.d) / (t.l * t.l)));
+      near = Math.min(near, length(sub(s.mid, add(t.a, scale(t.d, u)))));
+    }
+    if (near < 0.1 * size && near > worst) worst = near;
+  }
+  return worst;
+}
+
 /** Faces that already meet all round, drawn either way out, sewn and proved as `closeFaces` does. */
-function sewInFrame(solid, most) {
-  const out = outlineSolid(solid, most);
-  if (out.naked.length) return { ok: false, reason: `${out.naked.length} edges have a face on one side only`, edges: out.naked };
+function sewInFrame(solid, most, over) {
+  const out = outlineSolid(solid, most, over != null);
+  if (out.naked.length) return { ok: false, reason: `${out.naked.length} edges have a face on one side only`, edges: out.naked, out };
   const turn = orientFaces(out, (i) => outwardSense(solid, i));
   if (!turn.ok) return turn;
-  return closeInFrame(solid.faces.map((f, i) => ({ srf: f.srf, sense: turn.sense[i] })), out, most);
+  return closeInFrame(solid.faces.map((f, i) => ({ srf: f.srf, sense: turn.sense[i] })), out, most, over);
 }
 
 /**

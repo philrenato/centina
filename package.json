@@ -1,6 +1,6 @@
 {
   "name": "centina",
-  "version": "0.1.0-alpha.12",
+  "version": "0.1.0-alpha.13",
   "type": "module",
   "license": "MIT",
   "description": "A NURBS kernel in plain JavaScript: curves, surfaces, trimming, booleans, fillets and SubD over plain serializable data, with no runtime dependencies. Alpha; the README lists what it does not do.",
@@ -33,7 +33,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test 'test/*.test.mjs'"
   },
   "devDependencies": {
     "rhino3dm": "^8.17.0"

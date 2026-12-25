@@ -295,7 +295,7 @@ function unfolded(loop, frame, nodes) {
  * empty for a closed solid; `gape` is how far apart two faces' copies of one
  * edge were allowed to be.
  */
-function prepareSolid(solid, nodes, follow = false) {
+function prepareSolid(solid, nodes, follow = false, stretch = false) {
   const agreed = follow ? new Set() : agreedSteps(solid, nodes.most), keeps = agreed.size > 0, faces = solid.faces.map((f, i) => prepareFace(f, i, nodes, agreed));
   let naked = [], gape = Math.min(EDGE_WELD, nodes.most);
   // A face fitted to another's rim misses it by its fitting error, so what is still
@@ -303,7 +303,9 @@ function prepareSolid(solid, nodes, follow = false) {
   // The last round only counts what the one before it left open.
   // Two points next to each other on one face are two places: each goes to its own
   // mate on the face beside, and only where that closes nothing are they one.
-  for (const [weld, apart] of [...HEAL_STEPS.flatMap((w) => [[Math.min(w, nodes.most), true], [Math.min(w, nodes.most), false]]), [0, false]]) {
+  // A tolerant sew goes on to the widest gap it was given.
+  const steps = stretch && nodes.most > HEAL_STEPS.at(-1) ? [...HEAL_STEPS, nodes.most, nodes.most] : HEAL_STEPS;
+  for (const [weld, apart] of [...steps.flatMap((w) => [[Math.min(w, nodes.most), true], [Math.min(w, nodes.most), false]]), [0, false]]) {
     const uses = edgeUses(faces, nodes);
     naked = [...uses].filter(([, u]) => u.length === 1).map(([k, u]) => ({ key: k, ...u[0] }));
     if (!naked.length || !weld) break;
@@ -362,15 +364,98 @@ function prepareSolid(solid, nodes, follow = false) {
     if (!adds.size && !merged) continue;
     insertNodes(faces, adds, nodes);
   }
-  const open = naked.map((e) => { const l = e.f.loops[e.li]; return [nodes.points[nodes.root(l[e.i].id)], nodes.points[nodes.root(l[(e.i + 1) % l.length].id)]]; });
+  const open = naked.map((e) => { const l = e.f.loops[e.li]; const run = [nodes.points[nodes.root(l[e.i].id)], nodes.points[nodes.root(l[(e.i + 1) % l.length].id)]]; run.face = e.f.index; return run; });
   for (const f of faces) f.loops = f.loops.map((l) => once(l, f.frame, nodes));
   return { faces, gape, keeps, naked: open };
 }
 
+const BOUNDARY_STEPS = 12;       // pieces a boundary step is looked along where the other face's edge bends
+const MEET_ROUNDS = 80;          // alternating projections before two surfaces are said not to meet
+
+// A point on every one of `surfaces`, found from `from` by projecting onto each in
+// turn; null where they pass each other by more than `near`.
+function onEvery(surfaces, from, near) {
+  let p = from;
+  for (let k = 0; k < MEET_ROUNDS; k++) {
+    let moved = 0;
+    for (const srf of surfaces) { const c = closestPointOnSurface(srf, p), q = surfacePoint(srf, c.u, c.v); moved = Math.max(moved, dist(p, q)); p = q; }
+    if (moved <= near * 1e-3) break;
+  }
+  return surfaces.every((srf) => closestPointOnSurface(srf, p).distance <= near) ? p : null;
+}
+
+/**
+ * Faces whose outlines stop short of each other, brought together along their own
+ * surfaces: a corner of one outline lying within `reach` of another face's outline
+ * moves, on its own surface, to where those surfaces meet. A corner moves only
+ * where every surface beside it passes within `most` of the new place, so faces
+ * that truly stand apart stay apart. Returns the faces, or null where none moved.
+ */
+export function bringTogether(faces, reach, most) {
+  const rect = (srf) => { const d = domainOf(srf); return [[d.uMin, d.vMin], [d.uMax, d.vMin], [d.uMax, d.vMax], [d.uMin, d.vMax]]; };
+  const at = (srf, uv) => surfacePoint(srf, uv[0], uv[1]);
+  const outlines = faces.map((f) => {
+    const loops = [f.trimLoop ?? rect(f.srf), ...(f.trimHoles || [])];
+    const segments = [], lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (const loop of loops) loop.forEach((a, i) => {
+      const b = loop[(i + 1) % loop.length];
+      let p = at(f.srf, a);
+      for (let k = 1; k <= BOUNDARY_STEPS; k++) {
+        const q = at(f.srf, [a[0] + (b[0] - a[0]) * k / BOUNDARY_STEPS, a[1] + (b[1] - a[1]) * k / BOUNDARY_STEPS]);
+        segments.push([p, q]);
+        for (let c = 0; c < 3; c++) { lo[c] = Math.min(lo[c], p[c], q[c]); hi[c] = Math.max(hi[c], p[c], q[c]); }
+        p = q;
+      }
+    });
+    return { loops, segments, lo, hi };
+  });
+  const nearestOn = (o, p) => {
+    if ([0, 1, 2].some((c) => p[c] < o.lo[c] - reach || p[c] > o.hi[c] + reach)) return null;
+    let best = null;
+    for (const [a, b] of o.segments) {
+      const ab = sub(b, a), l = dot(ab, ab), t = l > 0 ? Math.max(0, Math.min(1, dot(sub(p, a), ab) / l)) : 0, q = add(a, scale(ab, t)), d = dist(p, q);
+      if (d <= reach && (!best || d < best.d)) best = { d, q };
+    }
+    return best;
+  };
+  let moved = 0;
+  const out = faces.map((f, i) => {
+    const { srf } = f, d = domainOf(srf), c = surfaceClosure(srf), span = [d.uMax - d.uMin, d.vMax - d.vMin], lo = [d.uMin, d.vMin], hi = [d.uMax, d.vMax];
+    let changed = false;
+    const loops = outlines[i].loops.map((loop) => loop.map((uv) => {
+      const p = at(srf, uv), beside = [];
+      outlines.forEach((o, j) => { if (j === i) return; const n = nearestOn(o, p); if (n) beside.push({ j, ...n }); });
+      beside.sort((a, b) => a.d - b.d);
+      if (!beside.length || beside[beside.length - 1].d <= NODE_WELD) return uv;
+      // A corner is on three surfaces where three faces are within reach; where
+      // they do not all meet, it is the edge it shares with the nearest.
+      let target = null, mate = null;
+      for (const n of [Math.min(beside.length, 2), 1]) {
+        const others = beside.slice(0, n);
+        const from = others.reduce((m, o) => add(m, scale(sub(o.q, p), 1 / (n + 1))), p);
+        target = onEvery([srf, ...others.map((o) => faces[o.j].srf)], from, most);
+        if (target && dist(target, p) <= reach) { mate = others; break; }
+      }
+      if (!mate || dist(target, p) <= NODE_WELD) return uv;
+      const hit = closestPointOnSurface(srf, target), to = [hit.u, hit.v];
+      // Across a closed direction the two sides are one place: stay on this one.
+      [c.closedU, c.closedV].forEach((closed, k) => { if (closed && Math.abs(to[k] - uv[k]) > span[k] / 2) to[k] = uv[k] - lo[k] < hi[k] - uv[k] ? lo[k] : hi[k]; });
+      if (!(dist(at(srf, to), target) <= most)) return uv;
+      changed = true;
+      return to;
+    }));
+    if (!changed) return f;
+    moved++;
+    return { ...f, trimLoop: loops[0], trimHoles: loops.slice(1) };
+  });
+  return moved ? out : null;
+}
+
+
 /** One solid's outlines on a node table of their own: { nodes, faces, gape, naked }. */
-export function outlineSolid(solid, most) {
+export function outlineSolid(solid, most, stretch) {
   const nodes = nodeTable(most);
-  return { nodes, ...prepareSolid(solid, nodes) };
+  return { nodes, ...prepareSolid(solid, nodes, false, stretch) };
 }
 
 /**

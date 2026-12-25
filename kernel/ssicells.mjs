@@ -37,6 +37,7 @@
 // than `tiny` is below the search's own floor and is not looked for.
 
 import { add, cross, dot, length, scale, sub } from './vec3.mjs';
+import { closestPointOnSurface } from './surface.mjs';
 
 const CELL_INFLATE = 0.5;          // how far past its own edges a piece is extended, as a fraction of its width
 const CELL_TRACE_STEPS = 8;        // samples across the shared range of T
@@ -708,7 +709,12 @@ export function searchPieces(srf1, srf2, onPoint, opts = {}) {
             if (Math.abs(k.gap) <= contactGap) {
               const kind = flat ? 'curve' : k.k1 * k.k2 > 0 ? 'touch' : 'crossing';
               if (!contacts.some((c) => c.kind === kind && length(sub(c.point, k.P)) < (flat ? curveZone * 0.5 : zone))) {
-                contacts.push({ kind, point: k.P, gap: k.gap, ...uv(a, b, k.x) });
+                // A foot in a piece's inflated margin belongs to the piece beside it,
+                // whose parameters the clamp does not give: they are read off the point.
+                const at = uv(a, b, k.x);
+                if (k.x[0] < 0 || k.x[0] > 1 || k.x[1] < 0 || k.x[1] > 1) { const c = closestPointOnSurface(srf1, k.P); at.u1 = c.u; at.v1 = c.v; }
+                if (k.x[2] < 0 || k.x[2] > 1 || k.x[3] < 0 || k.x[3] > 1) { const c = closestPointOnSurface(srf2, k.P); at.u2 = c.u; at.v2 = c.v; }
+                contacts.push({ kind, point: k.P, gap: k.gap, ...at });
               }
               if (flat && kMax * size < 1e-5 && contacts.filter((c) => c.kind === 'curve').length >= CELL_OVERLAP_CONTACTS) { overlap = true; break; }
               if (big <= (flat ? curveZone : zone)) continue;

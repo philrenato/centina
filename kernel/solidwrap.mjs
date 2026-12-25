@@ -182,10 +182,12 @@ function boundsOfPositions(positions) {
    inward, and its magnitude is the enclosed volume either way. */
 export function soupSignedVolume(p) {
   let vol = 0;
+  const x = p[0], y = p[1], z = p[2]; // about a corner of the soup: a far origin leaves only rounding
   for (let i = 0; i + 8 < p.length; i += 9) {
-    vol += (p[i] * (p[i + 4] * p[i + 8] - p[i + 5] * p[i + 7])
-          - p[i + 1] * (p[i + 3] * p[i + 8] - p[i + 5] * p[i + 6])
-          + p[i + 2] * (p[i + 3] * p[i + 7] - p[i + 4] * p[i + 6])) / 6;
+    const ax = p[i] - x, ay = p[i + 1] - y, az = p[i + 2] - z;
+    const bx = p[i + 3] - x, by = p[i + 4] - y, bz = p[i + 5] - z;
+    const cx = p[i + 6] - x, cy = p[i + 7] - y, cz = p[i + 8] - z;
+    vol += (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6;
   }
   return vol;
 }
@@ -878,8 +880,9 @@ function limitVolume(cage) {
   let c = { vertices: cage.vertices, faces: cage.faces, creases: {} };
   c = subdivideCatmullClark(subdivideCatmullClark(c));
   let vol = 0;
+  const o = c.vertices[0], off = (p) => [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
   for (const f of c.faces) for (const t of triangulateFace(f)) {
-    const a = c.vertices[t[0]], b = c.vertices[t[1]], q = c.vertices[t[2]];
+    const a = off(c.vertices[t[0]]), b = off(c.vertices[t[1]]), q = off(c.vertices[t[2]]);
     vol += (a[0] * (b[1] * q[2] - b[2] * q[1]) + a[1] * (b[2] * q[0] - b[0] * q[2])
           + a[2] * (b[0] * q[1] - b[1] * q[0])) / 6;
   }

@@ -101,7 +101,12 @@ export function faceFlux(srf, outer = null, holes = []) {
     }
     return { volume: dot(plane.point, vector) / 3, vector };
   }
-  const ku = distinctKnots(srf.knotsU), kv = distinctKnots(srf.knotsV);
+  // Five Gauss points are exact for a polynomial span and short of it for a
+  // rational one (a quarter circle), whose spans are taken in halves.
+  const w0 = srf.ctrlNet[0][0][3];
+  const rational = srf.ctrlNet.some((r) => r.some((p) => p[3] !== w0));
+  const spans = (k) => distinctKnots(k).flatMap((x, i, all) => (rational && i ? [(all[i - 1] + x) / 2, x] : [x]));
+  const ku = spans(srf.knotsU), kv = spans(srf.knotsV);
   const uLo = ku[0];
   let volume = 0;
   const vector = [0, 0, 0];

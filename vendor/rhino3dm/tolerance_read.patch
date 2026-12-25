@@ -1,0 +1,39 @@
+diff --git a/src/bindings/bnd_brep.cpp b/src/bindings/bnd_brep.cpp
+index 296e38e..c08a4ba 100644
+--- a/src/bindings/bnd_brep.cpp
++++ b/src/bindings/bnd_brep.cpp
+@@ -798,11 +798,13 @@ using namespace emscripten;
+ void initBrepBindings(void*)
+ {
+   class_<BND_BrepEdge, base<BND_CurveProxy>>("BrepEdge")
++    .property("tolerance", &BND_BrepEdge::Tolerance)
+     ;
+ 
+   class_<BND_BrepVertex, base<BND_Point>>("BrepVertex")
+     .property("vertexIndex", &BND_BrepVertex::VertexIndex)
+     .property("edgeCount", &BND_BrepVertex::EdgeCount)
++    .property("tolerance", &BND_BrepVertex::Tolerance)
+     .property("edgeIndices", &BND_BrepVertex::EdgeIndices)
+     ;
+ 
+diff --git a/src/bindings/bnd_brep.h b/src/bindings/bnd_brep.h
+index a7f4435..e7f5efb 100644
+--- a/src/bindings/bnd_brep.h
++++ b/src/bindings/bnd_brep.h
+@@ -12,6 +12,8 @@ class BND_BrepEdge : public BND_CurveProxy {
+   ON_BrepEdge* m_edge;
+ public:
+   BND_BrepEdge(ON_BrepEdge* edge, const ON_ModelComponentReference* compref);
++  // How far the edge stands off its faces, as the file records it; negative when unset.
++  double Tolerance() const { return m_edge->m_tolerance; }
+ };
+ 
+ // Mirrors RhinoCommon Rhino.Geometry.BrepLoopType (== ON_BrepLoop::TYPE values).
+@@ -83,6 +85,7 @@ public:
+   BND_TUPLE EdgeIndices() const;
+   std::vector<int> GetEdgeIndices() const;
+   int EdgeCount() const { return m_vertex->m_ei.Count();}
++  double Tolerance() const { return m_vertex->m_tolerance; }
+ };
+ 
+ class BND_BrepVertexList {

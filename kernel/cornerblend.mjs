@@ -799,6 +799,75 @@ export function blendEndTrimLoopFromPlane({ startPlane, endPlane, stationAt, uMi
   }
   return { ok: true, loop: lo.concat(hi) };
 }
+/* A triangle with one very short side. Where one edge at a corner turns only a
+   few degrees its round is a sliver a fraction of a millimeter wide, and the
+   rays of `sideVertexPatch` run almost along the two long sides and fold. Here
+   the two long sides are the rails: cubic Hermite sections cross from one to the
+   other, growing from the vertex between them, and a correction carries the
+   surface onto the short side with that neighbor's tangent plane.
+
+   `corners[0]` must be the vertex opposite the short side. Same conventions as
+   `sideVertexPatch`, and the same `evaluate(b0, b1, b2)`. */
+export function shortSidePatch({ corners, boundary, tangent }) {
+  if (!Array.isArray(corners) || corners.length !== 3) return { ok: false, reason: 'a triangular patch needs exactly three corners' };
+  if (!Array.isArray(boundary) || boundary.length !== 3 || boundary.some((f) => typeof f !== 'function')) return { ok: false, reason: 'a triangular patch needs exactly three boundary curves' };
+  if (!Array.isArray(tangent) || tangent.length !== 3 || tangent.some((f) => typeof f !== 'function')) return { ok: false, reason: 'this patch needs the three neighbors\' tangents' };
+  const comb = (...terms) => [0, 1, 2].map((k) => terms.reduce((q, [v, w]) => q + v[k] * w, 0));
+  const unit = (v) => norm(v) || [0, 0, 0];
+  const L = (s) => boundary[2](s), R = (s) => boundary[1](1 - s), E = (t) => boundary[0](t);
+  const h = 1e-4;
+  // Second order everywhere, one sided at the two ends.
+  const d = (f, x) => (x + h > 1 ? comb([f(x), 1.5 / h], [f(x - h), -2 / h], [f(x - 2 * h), 0.5 / h])
+    : x - h < 0 ? comb([f(x), -1.5 / h], [f(x + h), 2 / h], [f(x + 2 * h), -0.5 / h])
+      : comb([f(x + h), 0.5 / h], [f(x - h), -0.5 / h]));
+  // Which way is inward, decided once per side.
+  const facing = (cross, toward) => {
+    let v = 0;
+    for (let k = 1; k < 8; k++) v += dot(unit(cross(k / 8)), unit(toward(k / 8)));
+    const sign = v >= 0 ? 1 : -1;
+    return (s) => mul(unit(cross(s)), sign);
+  };
+  const inL = facing((s) => tangent[2](s), (s) => sub(R(s), L(s)));
+  const inR = facing((s) => tangent[1](1 - s), (s) => sub(L(s), R(s)));
+  /* Each section leaves a rail at a fixed mix of the rail's cross tangent and
+     its own direction, so it stays in that neighbor's tangent plane; the mix is
+     read where the section has to run along the short side. */
+  const width = len(sub(E(1), E(0)));
+  const mix = (v, inward, rail) => {
+    const x = unit(inward), a = unit(rail), g = dot(x, a), vx = dot(v, x), va = dot(v, a);
+    const den = 1 - g * g;
+    if (!(den > 1e-9) || !(width > 0)) return null;
+    return [(vx - g * va) / den / width, (va - g * vx) / den / width];
+  };
+  const cL = mix(d(E, 0), inL(1), d(L, 1)), cR = mix(mul(d(E, 1), -1), inR(1), d(R, 1));
+  if (!cL || !cR) return { ok: false, reason: 'the short side runs along its neighbor, so no patch can leave it' };
+  const leaving = (rail, inward, c, s) => {
+    const l = len(sub(R(s), L(s)));
+    return comb([inward(s), l * c[0]], [unit(d(rail, s)), l * c[1]]);
+  };
+  const m0 = (s) => leaving(L, inL, cL, s);
+  const m1 = (s) => mul(leaving(R, inR, cR, s), -1);
+  const hermite = (p0, v0, p1, v1, t) => {
+    const t2 = t * t, t3 = t2 * t;
+    return comb([p0, 2 * t3 - 3 * t2 + 1], [v0, t3 - 2 * t2 + t], [p1, -2 * t3 + 3 * t2], [v1, t3 - t2]);
+  };
+  const H = (s, t) => hermite(L(s), m0(s), R(s), m1(s), t);
+  const endL = d(L, 1), endR = d(R, 1), endM0 = d(m0, 1), endM1 = d(m1, 1);
+  const at = (s, t) => {
+    const top = H(1, t);
+    const slope = d((x) => H(x, t), 1);
+    return comb([H(s, t), 1], [sub(E(t), top), s * s * (3 - 2 * s)],
+      [sub(hermite(endL, endM0, endR, endM1, t), slope), s * s * s - s * s]);
+  };
+  const evaluate = (b0, b1, b2) => {
+    if (!Number.isFinite(b0) || !Number.isFinite(b1) || !Number.isFinite(b2)) return null;
+    if (Math.abs(b0 + b1 + b2 - 1) > 1e-6 || b0 < -1e-9 || b1 < -1e-9 || b2 < -1e-9) return null;
+    const s = 1 - b0;
+    if (s < 1e-12) return corners[0].slice();
+    return at(Math.min(1, s), Math.max(0, Math.min(1, b2 / s)));
+  };
+  return { ok: true, evaluate };
+}
 
 /* The patch as a surface the rest of a modeler can hold.
 
@@ -827,9 +896,28 @@ export function blendEndTrimLoopFromPlane({ startPlane, endPlane, stationAt, uMi
    Sampling is uniform in (u, v), not chord-length. The collapsed row has zero
    chord length along it, so a chord-length parameterization of this grid is
    degenerate by construction — it is not a tuning choice. */
-export function cornerPatchSurface({ corners, boundary, tangent, uSamples = 13, vSamples = 13, degU = 3, degV = 3, spacing = 'uniform', ...opts }) {
-  const patch = sideVertexPatch({ corners, boundary, tangent, ...opts });
+export function cornerPatchSurface({ corners, boundary, tangent, uSamples = 13, vSamples = 13, degU = 3, degV = 3, spacing = 'uniform', shortSide = false, settle = null, ...opts }) {
+  let patch;
+  if (shortSide) {
+    // Turned so the vertex opposite the shortest side is the surface's pole; a cyclic turn keeps the winding.
+    const across = [0, 1, 2].map((i) => len(sub(corners[(i + 1) % 3], corners[(i + 2) % 3])));
+    const first = across.indexOf(Math.min(...across));
+    const turn = (a) => Array.isArray(a) && [0, 1, 2].map((i) => a[(first + i) % 3]);
+    patch = shortSidePatch({ corners: turn(corners), boundary: turn(boundary), tangent: turn(tangent) });
+  } else patch = sideVertexPatch({ corners, boundary, tangent, ...opts });
   if (!patch.ok) return patch;
+  // `settle` moves every point, so it must leave the three sides where they are
+  // to within the tolerance the caller holds the seams to.
+  if (typeof settle === 'function') {
+    const loose = patch.evaluate;
+    patch = {
+      ...patch,
+      evaluate: (b0, b1, b2) => {
+        const p = loose(b0, b1, b2);
+        return p && settle(p);
+      },
+    };
+  }
   if (!(uSamples >= 2 && vSamples >= 2)) return { ok: false, reason: 'a patch needs at least two samples in each direction' };
   /* Uniform by default; clustering the stations at the boundaries is less
      accurate. The three ray terms are weighted by (b_j*b_k)^2, which vanish

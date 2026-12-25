@@ -92,8 +92,10 @@ function faceToward(outer, out, holes = []) {
 }
 export function solidVolume(solid) {
   let v = 0;
+  const o = solid.faces[0]?.outer[0];
   for (const f of solid.faces) for (const loop of [f.outer, ...(f.holes || [])]) {
-    for (let i = 1; i + 1 < loop.length; i++) v += dot(loop[0], cross(loop[i], loop[i + 1]));
+    const l = loop.map((p) => [p[0] - o[0], p[1] - o[1], p[2] - o[2]]);
+    for (let i = 1; i + 1 < l.length; i++) v += dot(l[0], cross(l[i], l[i + 1]));
   }
   return v / 6;
 }

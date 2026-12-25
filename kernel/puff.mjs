@@ -923,7 +923,8 @@ function mhOrient(P, quads) {
   for (let s0 = 0; s0 < quads.length; s0++) { if (seen[s0]) continue; seen[s0] = true; const st = [s0];
     while (st.length) { const fi = st.pop(), f = quads[fi]; for (let k = 0; k < 4; k++) { const a = f[k], b = f[(k + 1) % 4]; for (const gj of (eface.get(uk(a, b)) || [])) { if (gj === fi || seen[gj]) continue; if (has(quads[gj], a, b)) quads[gj].reverse(); seen[gj] = true; st.push(gj); } } } }
   let vol = 0; const tri = (p, q, r) => p[0] * (q[1] * r[2] - q[2] * r[1]) - p[1] * (q[0] * r[2] - q[2] * r[0]) + p[2] * (q[0] * r[1] - q[1] * r[0]);
-  for (const f of quads) { const A = P[f[0]], B = P[f[1]], C = P[f[2]], D = P[f[3]]; vol += tri(A, B, C) + tri(A, C, D); }
+  const o = P[quads[0]?.[0]], off = (v) => [P[v][0] - o[0], P[v][1] - o[1], P[v][2] - o[2]];
+  for (const f of quads) { const A = off(f[0]), B = off(f[1]), C = off(f[2]), D = off(f[3]); vol += tri(A, B, C) + tri(A, C, D); }
   if (vol < 0) for (const f of quads) f.reverse();
 }
 function mhCheck(P, quads, target, nRims, nLoops) {

@@ -601,7 +601,7 @@ export function infillBodyCheck(mesh) {
     const ar = vlen(vcross(vsub(B, A), vsub(C, A))) / 2;
     if (!(ar > tol * tol)) continue;
     area += ar;
-    vol6 += vdot(A, vcross(B, C));
+    vol6 += vdot(vsub(A, bmin), vcross(vsub(B, bmin), vsub(C, bmin)));
     tris.push(a, b, c);
   }
   const edgeUse = new Map();

@@ -195,17 +195,17 @@ function loopEdgeDirection(loop, a, b) {
 // sitting inside a cavity of another solid without a special case.
 
 // Signed volume of one shell, by the divergence theorem over tetrahedra
-// fanned from the origin. The origin needs no relationship to the shell:
-// a tetrahedron behind it contributes negatively and the far face's own
-// contribution cancels it, so the total is the enclosed volume wherever
-// the shell sits.
+// fanned from the shell's first point. A tetrahedron behind it contributes
+// negatively and the far face's own contribution cancels it; taken on the
+// shell, the terms stay the size of the shell wherever it sits.
 function shellSignedVolume(loops, faceIdx, points) {
   let v = 0;
+  const o = points[loops[faceIdx[0]][0]], off = (p) => [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
   for (const f of faceIdx) {
     const l = loops[f];
-    const a = points[l[0]];
+    const a = off(points[l[0]]);
     for (let i = 1; i + 1 < l.length; i++) {
-      const b = points[l[i]], c = points[l[i + 1]];
+      const b = off(points[l[i]]), c = off(points[l[i + 1]]);
       v += (a[0] * (b[1] * c[2] - b[2] * c[1])
         - a[1] * (b[0] * c[2] - b[2] * c[0])
         + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6;

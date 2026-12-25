@@ -13,7 +13,7 @@ with no runtime dependencies, no build step, no renderer and no DOM.
 Centina is the geometry kernel of [Unreason3D](#the-app), a NURBS modeler built
 to teach CAD to design students.
 
-> **Alpha.** `0.1.0-alpha.12`. The API is not frozen and can change between
+> **Alpha.** `0.1.0-alpha.13`. The API is not frozen and can change between
 > alpha releases. Read [what it does not do](#what-it-does-not-do) before you
 > build on it.
 
@@ -31,7 +31,8 @@ URL. It needs Node 18 or later.
   sewing, union, difference and intersection, shelling, push/pull of a face,
   hole removal.
 - **Fillets**: rolling-ball sections and blend surfaces at constant and variable
-  radius, chamfer sections, corner patches.
+  radius, chamfer sections, corner patches, and curvature-continuous (G2)
+  setback corners as one trimmed degree-7 face.
 - **SubD**: Catmull-Clark, exact limit positions, and conversion of a cage to
   bicubic NURBS patches.
 - **Measurement**: mass properties, curvature, continuity grades across the edges
@@ -116,8 +117,6 @@ treated as coincident.
   result. The torus corner piece needs its two paired rounds to have the same
   radius.
 - No face-face blend with hold lines.
-- `removeHole` cannot separate crossing holes. With two equal through holes
-  that cross, picking either one removes both.
 - `intersectSurfaces` returns one curve and can miss a cut. Use
   `intersectSurfacesComplete`, which searches for every component and reports
   in `loopSearchProven` whether the search finished.

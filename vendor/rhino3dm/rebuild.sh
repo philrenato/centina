@@ -13,13 +13,15 @@
 #     git apply <this-repo>/vendor/rhino3dm/subd_authoring.patch
 #     git apply <this-repo>/vendor/rhino3dm/annotation_authoring.patch
 #     git apply <this-repo>/vendor/rhino3dm/trim_curve.patch
+#     git apply <this-repo>/vendor/rhino3dm/tolerance_read.patch
 #
 # `brep_authoring.patch` and `subd_authoring.patch` (SubD.addVertex/addFace4/
 # addFace/setEdgeCrease/setEdgeSharpness/updateUnsetTagsAndSectorCoefficients/
 # isValid — a SubD can be built and written, not only read) and `annotation_authoring.patch`
 # (File3dmObjectTable.addLinearDimension, DimLinear.measurement / userText — an aligned
 # linear dimension can be written and its measured value and text read back) and `trim_curve.patch`
-# (BrepTrim.uvSamples — a trim's 2-D curve in the surface's NURBS parameters) are the only local changes to that tree. The toolchain is emcc,
+# (BrepTrim.uvSamples — a trim's 2-D curve in the surface's NURBS parameters) and `tolerance_read.patch`
+# (BrepEdge.tolerance / BrepVertex.tolerance) are the only local changes to that tree. The toolchain is emcc,
 # cmake and python3 — no emsdk directory and no EMSDK env var needed.
 # Homebrew's emscripten runs on whichever python3 is first on PATH and
 # refuses 3.9 (the Xcode one): put /opt/homebrew/opt/python@3.14/bin first
