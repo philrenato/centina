@@ -597,6 +597,9 @@ export function triangulatePolygon2D(poly) {
   for (const p of poly) { if (p[0] < bx0) bx0 = p[0]; if (p[0] > bx1) bx1 = p[0]; if (p[1] < by0) by0 = p[1]; if (p[1] > by1) by1 = p[1]; }
   const thinH = THIN_EAR_REL * Math.hypot(bx1 - bx0, by1 - by0);
   let passThin = false;
+  // A vertex refused for holding another is refused again, without the scan, while
+  // its neighbors and that vertex are all still there.
+  const held = new Array(n), gone = new Uint8Array(n);
   const triangles = [];
   let guard = 0;
   while (idx.length > 3 && guard++ < maxIter) {
@@ -619,19 +622,25 @@ export function triangulatePolygon2D(poly) {
       // rejecting them all and leaving an unindicated triangulation gap (see
       // emitClippedCell's own residual-area safety net for the case this still
       // slips past).
+      const was = held[iCur];
+      if (was && was[0] === iPrev && was[1] === iNext && !gone[was[2]]) continue;
       let containsOther = false;
       for (const j of idx) {
         if (j === iPrev || j === iCur || j === iNext) continue;
         const p = poly[j];
+        if (!pointInTri(p, a, b, c)) continue;
         const sameAsA = Math.hypot(p[0] - a[0], p[1] - a[1]) < 1e-9;
         const sameAsB = Math.hypot(p[0] - b[0], p[1] - b[1]) < 1e-9;
         const sameAsC = Math.hypot(p[0] - c[0], p[1] - c[1]) < 1e-9;
         if (sameAsA || sameAsB || sameAsC) continue;
-        if (pointInTri(p, a, b, c)) { containsOther = true; break; }
+        held[iCur] = [iPrev, iNext, j];
+        containsOther = true;
+        break;
       }
       if (containsOther) continue;
       triangles.push([iPrev, iCur, iNext]);
       idx.splice(i, 1);
+      gone[iCur] = 1;
       clipped = true;
       break;
     }

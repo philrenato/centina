@@ -435,15 +435,15 @@ function sharpLoop(faces, out, across, fillet, f, li) {
   return { points, touched };
 }
 
-// A flat face on the plane of `plane` bounded by `loops` of points, outer first.
-function flatFace(plane, loops) {
+// A flat face on the plane of `plane` bounded by `loops` of points, outer first, in the color of the face it redraws.
+function flatFace(plane, loops, color) {
   const n = plane.normal, a = Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0], c = cross(a, n), x = scale(c, 1 / length(c)), y = cross(n, x);
   const flat = loops.map((l) => l.map((p) => [dot(sub(p, plane.point), x), dot(sub(p, plane.point), y)]));
   const us = flat.flat().map((p) => p[0]), vs = flat.flat().map((p) => p[1]);
   const u0 = Math.min(...us), v0 = Math.min(...vs), w = Math.max(...us) - u0, h = Math.max(...vs) - v0;
   const at = (i, j) => [...add(plane.point, add(scale(x, u0 + w * i), scale(y, v0 + h * j))), 1];
   const uv = flat.map((l) => l.map((p) => [(p[0] - u0) / w, (p[1] - v0) / h]));
-  return { srf: { degU: 1, degV: 1, knotsU: [0, 0, 1, 1], knotsV: [0, 0, 1, 1], ctrlNet: [[at(0, 0), at(0, 1)], [at(1, 0), at(1, 1)]] }, trimLoop: uv[0], trimHoles: uv.slice(1) };
+  return { srf: { degU: 1, degV: 1, knotsU: [0, 0, 1, 1], knotsV: [0, 0, 1, 1], ctrlNet: [[at(0, 0), at(0, 1)], [at(1, 0), at(1, 1)]] }, trimLoop: uv[0], trimHoles: uv.slice(1), ...(color ? { color } : {}) };
 }
 
 // Whether every hole still stands inside the outline and clear of the other
@@ -471,7 +471,7 @@ function unfillet(faces, framed, out, across, turn, fillet, unit) {
         if (c.refuse) return refuseAt(c.refuse, c.face);
         loops.push(c.points);
       }
-      face = flatFace(fillet.planes[i], loops);
+      face = flatFace(fillet.planes[i], loops, faces[i].color);
       const [outer, ...holes] = [face.trimLoop, ...face.trimHoles];
       // The new outline must keep its winding and not cross itself, and its holes must stay clear.
       const was = out.faces[i].loops[0].map((x) => x.uv);
@@ -646,7 +646,7 @@ function unring(faces, framed, out, across, turn, ring, unit, size) {
             return add(center, add(scale(x, on.wall * Math.cos(t)), scale(y, on.wall * Math.sin(t))));
           }));
         }
-        face = flatFace(plane, loops);
+        face = flatFace(plane, loops, faces[i].color);
         const [outer, ...holes] = [face.trimLoop, ...face.trimHoles];
         // The flat face's other holes must still lie inside its outline and clear of the new rim.
         if (!holesClear(outer, holes)) return refuseAt('hole', i);

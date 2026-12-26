@@ -226,7 +226,7 @@ export function shellFaces(solid, open, wall, opts = {}) {
   const f = frameSolid(solid, unit);
   const r = shellInFrame(f.solid, open, wall / unit, { ...opts, weld, ...(opts.tolerance == null ? {} : { tolerance: opts.tolerance / unit }) });
   if (!r.ok) return { ...r, points: r.points.map((p) => framePoint(p, unit)), edges: unframeEdges(r.edges, unit) };
-  return { ...r, faces: unframeFaces(r.faces, unit, f.homes), solid: unframeBrep(r.solid, unit), volume: r.volume * unit ** 3, maxWeld: r.maxWeld * unit };
+  return { ...r, faces: unframeFaces(r.faces, unit, f.homes), solid: unframeBrep(r.solid, unit, null, f.homes), volume: r.volume * unit ** 3, maxWeld: r.maxWeld * unit };
 }
 
 /**

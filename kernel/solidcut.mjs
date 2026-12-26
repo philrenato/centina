@@ -40,7 +40,7 @@ const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 // than that are made one. `applied` is the furthest anything has been moved.
 function nodeTable(most = Infinity) {
   const weld = Math.min(NODE_WELD, most), cell = weld * 4;
-  const points = [], grid = new Map(), alias = [], members = new Map();
+  const points = [], grid = new Map(), alias = [], members = new Map(), allowed = new Map();
   const root = (i) => { while (alias[i] !== i) i = alias[i] = alias[alias[i]]; return i; };
   // Two cells may share a number: every answer is by distance, so a shared bucket
   // only holds a few more points to measure.
@@ -48,6 +48,10 @@ function nodeTable(most = Infinity) {
   const table = {
     points, root, most, applied: 0,
     moved(d) { if (d > table.applied) table.applied = d; },
+    // A node on a face whose file records looser edges may be moved as far as those say.
+    widest: most,
+    allow(i, far) { const r = root(i); if (far > (allowed.get(r) ?? most)) { allowed.set(r, far); table.widest = Math.max(table.widest, far); } },
+    limit: (i) => allowed.get(root(i)) ?? most,
     find(p, tol = weld) {
       let best = -1, d = tol;
       const x0 = Math.floor((p[0] - tol) / cell), x1 = Math.floor((p[0] + tol) / cell), y0 = Math.floor((p[1] - tol) / cell), y1 = Math.floor((p[1] + tol) / cell), z0 = Math.floor((p[2] - tol) / cell), z1 = Math.floor((p[2] + tol) / cell);
@@ -73,9 +77,11 @@ function nodeTable(most = Infinity) {
       const keep = Math.min(a, b), gone = Math.max(a, b), moving = members.get(gone) ?? [gone];
       let far = 0;
       for (const i of moving) far = Math.max(far, dist(points[i], points[keep]));
-      if (far > most) return false;
+      const limit = Math.max(table.limit(a), table.limit(b));
+      if (far > limit) return false;
       table.moved(far);
       alias[gone] = keep;
+      table.allow(keep, limit);
       members.set(keep, [...(members.get(keep) ?? [keep]), ...moving]);
       return true;
     },
@@ -226,8 +232,10 @@ function onEdgeUV(face, a, b, p) {
   const e = d(t), q = at(t);
   const onBorder = [0, 1].some((ax) => a[ax] === b[ax] && (a[ax] === face.frame.lo[ax] || a[ax] === face.frame.hi[ax]));
   if (onBorder || e <= 1e-7) return { t, uv: q, off: e };
-  const c = closestPointOnSurface(face.srf, p);
-  return { t, uv: [c.u, c.v], off: e };
+  const c = closestPointOnSurface(face.srf, p), uv = [c.u, c.v];
+  // The two sides of a closed direction are one place: the point stays on the edge's.
+  for (const k of [0, 1]) if (face.frame.closed[k] && Math.abs(uv[k] - q[k]) > (face.frame.hi[k] - face.frame.lo[k]) / 2) uv[k] = uv[k] - face.frame.lo[k] < face.frame.hi[k] - uv[k] ? face.frame.hi[k] : face.frame.lo[k];
+  return { t, uv, off: e };
 }
 
 function insertNodes(faces, adds, nodes) {
@@ -244,7 +252,7 @@ function insertNodes(faces, adds, nodes) {
       const r = nodes.root(id);
       if (r === x || r === y || put.some((q) => q.id === r)) continue;
       const at = onEdgeUV(f, a.uv, b.uv, nodes.points[r]), gap = dist(surfacePoint(f.srf, at.uv[0], at.uv[1]), nodes.points[r]);
-      if (gap > nodes.most) off.add(`${key}:${r}`);
+      if (gap > Math.max(nodes.most, f.reach ?? 0)) off.add(`${key}:${r}`);
       else put.push({ id: r, gap, ...at });
     }
     return { key, put: put.sort((q, r) => q.t - r.t) };
@@ -295,8 +303,16 @@ function unfolded(loop, frame, nodes) {
  * empty for a closed solid; `gape` is how far apart two faces' copies of one
  * edge were allowed to be.
  */
-function prepareSolid(solid, nodes, follow = false, stretch = false) {
+function prepareSolid(solid, nodes, follow = false, stretch = false, flush = 0) {
   const agreed = follow ? new Set() : agreedSteps(solid, nodes.most), keeps = agreed.size > 0, faces = solid.faces.map((f, i) => prepareFace(f, i, nodes, agreed));
+  // `reach` on a face is in flushes: how far its own file says its edges stand off.
+  if (flush) solid.faces.forEach((face, i) => {
+    const far = (face.reach ?? 0) * flush;
+    if (!(far > nodes.most)) return;
+    faces[i].reach = far;
+    stretch = true;
+    for (const loop of faces[i].loops) for (const c of loop) nodes.allow(c.id, far);
+  });
   let naked = [], gape = Math.min(EDGE_WELD, nodes.most);
   // A face fitted to another's rim misses it by its fitting error, so what is still
   // unpaired is tried again a little wider, never wider than a solid may gape.
@@ -304,7 +320,7 @@ function prepareSolid(solid, nodes, follow = false, stretch = false) {
   // Two points next to each other on one face are two places: each goes to its own
   // mate on the face beside, and only where that closes nothing are they one.
   // A tolerant sew goes on to the widest gap it was given.
-  const steps = stretch && nodes.most > HEAL_STEPS.at(-1) ? [...HEAL_STEPS, nodes.most, nodes.most] : HEAL_STEPS;
+  const steps = stretch && nodes.widest > HEAL_STEPS.at(-1) ? [...HEAL_STEPS, nodes.most, nodes.most] : HEAL_STEPS;
   for (const [weld, apart] of [...steps.flatMap((w) => [[Math.min(w, nodes.most), true], [Math.min(w, nodes.most), false]]), [0, false]]) {
     const uses = edgeUses(faces, nodes);
     naked = [...uses].filter(([, u]) => u.length === 1).map(([k, u]) => ({ key: k, ...u[0] }));
@@ -326,7 +342,9 @@ function prepareSolid(solid, nodes, follow = false, stretch = false) {
     for (const e of naked) {
       const loop = e.f.loops[e.li], a = loop[e.i], b = loop[(e.i + 1) % loop.length];
       const ia = nodes.root(a.id), ib = nodes.root(b.id), A = nodes.points[ia], B = nodes.points[ib];
-      const sag = sagOf(loop, e.i, nodes), tol = Math.max(weld, sag * 2);
+      // The last, widest rounds reach as far as the face's own file does.
+      const own = stretch && weld >= nodes.most ? e.f.reach ?? 0 : 0;
+      const sag = sagOf(loop, e.i, nodes), tol = Math.max(weld, sag * 2, own);
       const lo = Math.min(A[0], B[0]) - tol, hi = Math.max(A[0], B[0]) + tol, ab = sub(B, A), l2 = dot(ab, ab);
       let s = 0, t = list.length;
       while (s < t) { const m = (s + t) >> 1; if (list[m].p[0] < lo) s = m + 1; else t = m; }
@@ -336,8 +354,8 @@ function prepareSolid(solid, nodes, follow = false, stretch = false) {
         // Two faces' copies of one corner may miss each other by a chord's sag: put
         // beside each other on the rim they would leave an edge of that length.
         const dA = dist(p, A), dB = dist(p, B);
-        const copy = (q, d) => d <= Math.min(tol, weld * 3, nodes.most) && ![...(ends.get(q) ?? [])].some((x) => ends.get(id).has(x));
-        const atA = dA <= weld || copy(ia, dA), atB = dB <= weld || copy(ib, dB);
+        const copy = (q, d) => d <= Math.min(tol, Math.max(weld * 3, own), Math.max(nodes.most, own)) && ![...(ends.get(q) ?? [])].some((x) => ends.get(id).has(x));
+        const atA = dA <= Math.max(weld, own) || copy(ia, dA), atB = dB <= Math.max(weld, own) || copy(ib, dB);
         if (atA || atB) {
           if (!apart) { if (nodes.merge(id, dA <= dB ? ia : ib)) merged++; continue; }
           if (atA) pairs.push([dA, id, ia]);
@@ -407,14 +425,25 @@ export function bringTogether(faces, reach, most) {
         p = q;
       }
     });
-    return { loops, segments, lo, hi };
+    // Boxes over runs of segments, so a point is measured only against those near it.
+    const runs = [];
+    for (let s = 0; s < segments.length; s += BOUNDARY_STEPS) {
+      const run = segments.slice(s, s + BOUNDARY_STEPS), low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
+      for (const seg of run) for (const p of seg) for (let c = 0; c < 3; c++) { low[c] = Math.min(low[c], p[c]); high[c] = Math.max(high[c], p[c]); }
+      runs.push({ run, lo: low, hi: high });
+    }
+    return { loops, runs, lo, hi };
   });
   const nearestOn = (o, p) => {
-    if ([0, 1, 2].some((c) => p[c] < o.lo[c] - reach || p[c] > o.hi[c] + reach)) return null;
+    const clear = (box) => p[0] < box.lo[0] - reach || p[0] > box.hi[0] + reach || p[1] < box.lo[1] - reach || p[1] > box.hi[1] + reach || p[2] < box.lo[2] - reach || p[2] > box.hi[2] + reach;
+    if (clear(o)) return null;
     let best = null;
-    for (const [a, b] of o.segments) {
-      const ab = sub(b, a), l = dot(ab, ab), t = l > 0 ? Math.max(0, Math.min(1, dot(sub(p, a), ab) / l)) : 0, q = add(a, scale(ab, t)), d = dist(p, q);
-      if (d <= reach && (!best || d < best.d)) best = { d, q };
+    for (const r of o.runs) {
+      if (clear(r)) continue;
+      for (const [a, b] of r.run) {
+        const ab = sub(b, a), l = dot(ab, ab), t = l > 0 ? Math.max(0, Math.min(1, dot(sub(p, a), ab) / l)) : 0, q = add(a, scale(ab, t)), d = dist(p, q);
+        if (d <= reach && (!best || d < best.d)) best = { d, q };
+      }
     }
     return best;
   };
@@ -453,9 +482,9 @@ export function bringTogether(faces, reach, most) {
 
 
 /** One solid's outlines on a node table of their own: { nodes, faces, gape, naked }. */
-export function outlineSolid(solid, most, stretch) {
+export function outlineSolid(solid, most, stretch, flush) {
   const nodes = nodeTable(most);
-  return { nodes, ...prepareSolid(solid, nodes, false, stretch) };
+  return { nodes, ...prepareSolid(solid, nodes, false, stretch, flush) };
 }
 
 /**

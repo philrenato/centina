@@ -13,7 +13,7 @@ with no runtime dependencies, no build step, no renderer and no DOM.
 Centina is the geometry kernel of [Unreason3D](#the-app), a NURBS modeler built
 to teach CAD to design students.
 
-> **Alpha.** `0.1.0-alpha.13`. The API is not frozen and can change between
+> **Alpha.** `0.1.0-alpha.14`. The API is not frozen and can change between
 > alpha releases. Read [what it does not do](#what-it-does-not-do) before you
 > build on it.
 
@@ -42,7 +42,7 @@ URL. It needs Node 18 or later.
   a directional light deformer for quad cages, and coarse-cage XPBD with bonds
   that hold a cage to a host surface.
 - **Interchange**: `.3dm` (Rhino) read and write, from a separate entry point,
-  `centina/io3dm`.
+  `centina/io3dm`, including per-face color.
 - **Shading data**: AgX tone mapping, HDRI environment recipes with their
   rasterizer, and a material pack. These came with the app. They return numbers
   and typed arrays and draw nothing.
@@ -109,7 +109,11 @@ treated as coincident.
 - No STEP import or export, and no IGES. The Unreason3D app handles both
   through OpenCascade compiled to WebAssembly, which is not part of Centina.
 - No general tolerant modeling or geometry healing. Input is expected to be
-  clean. Gaps wider than the document tolerance are not closed by the booleans.
+  clean. `solidBoolean` does not close gaps wider than the tolerance it is given.
+  For an imported solid with looser edges, `sewSolid` with `tolerant: true` sews
+  across up to 5 times that tolerance, or as far as a face's `reach` says.
+  `mendedOperand(solid, flush)` prepares such a solid for a Boolean; when the
+  result carries a `flush` property, pass it as `opts.flush`.
 - No non-manifold topology.
 - Booleans can refuse a valid pair. Check `ok` before you use the result.
 - No single call that fillets a solid. The kernel builds the sections, blend

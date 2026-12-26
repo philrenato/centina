@@ -14,6 +14,7 @@
 #     git apply <this-repo>/vendor/rhino3dm/annotation_authoring.patch
 #     git apply <this-repo>/vendor/rhino3dm/trim_curve.patch
 #     git apply <this-repo>/vendor/rhino3dm/tolerance_read.patch
+#     git apply <this-repo>/vendor/rhino3dm/face_color.patch
 #
 # `brep_authoring.patch` and `subd_authoring.patch` (SubD.addVertex/addFace4/
 # addFace/setEdgeCrease/setEdgeSharpness/updateUnsetTagsAndSectorCoefficients/
@@ -21,7 +22,8 @@
 # (File3dmObjectTable.addLinearDimension, DimLinear.measurement / userText — an aligned
 # linear dimension can be written and its measured value and text read back) and `trim_curve.patch`
 # (BrepTrim.uvSamples — a trim's 2-D curve in the surface's NURBS parameters) and `tolerance_read.patch`
-# (BrepEdge.tolerance / BrepVertex.tolerance) are the only local changes to that tree. The toolchain is emcc,
+# (BrepEdge.tolerance / BrepVertex.tolerance) and `face_color.patch` (BrepFace.perFaceColor, read and write)
+# are the only local changes to that tree. The toolchain is emcc,
 # cmake and python3 — no emsdk directory and no EMSDK env var needed.
 # Homebrew's emscripten runs on whichever python3 is first on PATH and
 # refuses 3.9 (the Xcode one): put /opt/homebrew/opt/python@3.14/bin first
@@ -72,6 +74,9 @@ strings -a "$BUILD/rhino3dm.wasm" | grep -qx "addLinearDimension" \
 
 strings -a "$BUILD/rhino3dm.wasm" | grep -qx "uvSamples" \
   || { echo "REFUSE: built wasm has no uvSamples — the trim curve patch is not in this build"; exit 1; }
+
+strings -a "$BUILD/rhino3dm.wasm" | grep -qx "perFaceColor" \
+  || { echo "REFUSE: built wasm has no perFaceColor — the face color patch is not in this build"; exit 1; }
 
 # The worker imports an ES module; McNeel's output is UMD. One appended line is
 # the whole difference.

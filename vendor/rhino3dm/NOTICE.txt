@@ -28,7 +28,7 @@ which writing a SubD requires.
 
 WHAT THE PATCHES CHANGE
 ----------------------------------------------------------------
-This build is modified, and the modification is ours. The five patches in
+This build is modified, and the modification is ours. The six patches in
 this directory are the exact diffs.
 
 `brep_authoring.patch` binds ON_Brep's own construction API (AddSurface,
@@ -49,6 +49,9 @@ dimension and reads back its measurement and text.
 `tolerance_read.patch` binds the recorded tolerance of each edge and
 vertex (BrepEdge.tolerance, BrepVertex.tolerance), so a file's own tolerances
 can be read.
+
+`face_color.patch` adds BrepFace.perFaceColor, which reads, sets and clears a
+face's own display color. Only version 7 and later archives hold it.
 
 The patches call what openNURBS already provides and change none of its
 behavior.

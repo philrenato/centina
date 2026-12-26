@@ -16,6 +16,11 @@
    one that still dents past G2_CORNER_LIMITS.dent is refused. The
    trim loop is the projection of the six boundary curves.
 
+   The face curves set most of how hard the patch curves. Where one fixed shape
+   leaves every setback and net past the bulge limit, each curve's handles are
+   fitted to its own two ends and the face is solved again with rows against any
+   principal curvature past the limit, re-read each round (LADDER_FAIR).
+
    n is the direction whose largest angle to the three face normals is smallest.
    The height field needs every boundary normal well within a right angle of it.
    Three faces and the blends between them keep their outward normals in the
@@ -67,6 +72,35 @@ function heightDirection([p, q, s]) {
   return best;
 }
 
+// The sharpest curvature of the face curve whose handles are fractions `k0`,
+// `k1` of the way from each end to the crossing of the two tangency lines.
+function faceCurvePeak(P0, P1, u, w, k0, k1) {
+  const P = [P0, add(P0, mul(u, k0)), add(P0, mul(u, 2 * k0)), add(P1, mul(w, 2 * k1)), add(P1, mul(w, k1)), P1];
+  const step = (Q) => Q.slice(1).map((q, i) => mul(sub(q, Q[i]), Q.length - 1));
+  const first = step(P), second = step(first);
+  let peak = 0;
+  for (let i = 0; i <= 48; i++) {
+    const a = bezierPoint(first, i / 48), v = len(a);
+    peak = Math.max(peak, len(cross(a, bezierPoint(second, i / 48))) / (v * v * v));
+  }
+  return peak;
+}
+
+/* The pair of handle fractions that bends the face curve least at its worst
+   point. A side whose two ends sit unequally far from the crossing needs unequal
+   fractions, and the face beside it curves as hard as this curve makes it. The
+   search is symmetric in the two ends; `u`, `w` run from each end to the crossing. */
+function fairFill(P0, P1, u, w) {
+  let best = null;
+  for (let i = 4; i <= 25; i++) {
+    for (let j = 4; j <= 25; j++) {
+      const score = faceCurvePeak(P0, P1, u, w, i / 50, j / 50) * (1 + 1e-6 * Math.abs(i - j));
+      if (!best || score < best[0]) best = [score, i / 50, j / 50];
+    }
+  }
+  return [best[1], best[2]];
+}
+
 /**
  * The geometry of a three-edge corner: the set-back blends, the flat faces and
  * the six curves bounding the hole.
@@ -75,7 +109,8 @@ function heightDirection([p, q, s]) {
  * radius on each, `profile` 'smooth' or 'arc', one for all or one per edge. `setback` is how far past the last crossing of the tangency
  * lines each blend stops, in units of the largest radius. `faceFill` (0..0.5)
  * places the inner control points of the face curves, whose curvature is zero at
- * both ends.
+ * both ends; a [near i, near j] pair per face sets each end, and 'fair' picks the
+ * pairs that bend each curve least.
  */
 export function g2CornerGeometry({
   vertex = [0, 0, 0], edges, radii, profile = 'smooth', setback = 1, faceFill = 0.3, length = null, concave = false,
@@ -178,7 +213,7 @@ export function g2CornerGeometry({
 
   // The six sides in order round the hole. Fillet i's end runs from face
   // (i-1, i) to face (i, i+1); face (i, i+1)'s curve carries on to fillet i+1.
-  const sides = [];
+  const sides = [], fills = [];
   for (let i = 0; i < 3; i++) {
     const j = (i + 1) % 3;
     const fil = fillets[i];
@@ -195,10 +230,15 @@ export function g2CornerGeometry({
     const l1 = c * l0 - dot(d, a[j]);
     // Round a reflex face the curve has further to stay off the far side; on the
     // other two faces of a saddle a shorter curve keeps the Smooth face's peak down.
-    const k = Math.max(0.05, Math.min(0.5, odd < 0 ? faceFill : reflex(i, j) ? Math.max(faceFill, 0.4) : Math.min(faceFill, 0.25)));
+    // One fraction for both ends of the curve, or a [near i, near j] pair per face.
+    const own = faceFill === 'fair' || Array.isArray(faceFill);
+    const fill = faceFill === 'fair' ? fairFill(P0, P1, mul(a[i], -l0), mul(a[j], -l1)) : Array.isArray(faceFill) ? faceFill[i] : [faceFill, faceFill];
+    const held = (f) => (own || odd < 0 ? f : reflex(i, j) ? Math.max(f, 0.4) : Math.min(f, 0.25));
+    const [k0, k1] = fill.map((f) => Math.max(0.05, Math.min(0.5, held(f))));
+    fills.push([k0, k1]);
     const poles = [
-      P0, sub(P0, mul(a[i], k * l0)), sub(P0, mul(a[i], 2 * k * l0)),
-      sub(P1, mul(a[j], 2 * k * l1)), sub(P1, mul(a[j], k * l1)), P1,
+      P0, sub(P0, mul(a[i], k0 * l0)), sub(P0, mul(a[i], 2 * k0 * l0)),
+      sub(P1, mul(a[j], 2 * k1 * l1)), sub(P1, mul(a[j], k1 * l1)), P1,
     ];
     const face = faces[i];
     sides.push({
@@ -220,7 +260,7 @@ export function g2CornerGeometry({
     return away !== (odd >= 0 && bent[i]) ? mul(nn, -1) : nn;
   });
   const n = heightDirection(outward);
-  return { ok: true, sides, n, radiusMax: rMax, reach, ends: X, vertex, edges: a, radii, mixed: odd >= 0, dihedral: dihedral.map((t) => (t * 180) / Math.PI) };
+  return { ok: true, sides, n, radiusMax: rMax, reach, ends: X, vertex, edges: a, radii, mixed: odd >= 0, fills, dihedral: dihedral.map((t) => (t * 180) / Math.PI) };
 }
 
 /*
@@ -403,11 +443,94 @@ function bandedLeastSquares(rows, n, bw) {
   return backSubstitute(bandedTriangle(rows, n, bw), n, bw);
 }
 
-// The triangle as rows again: the same normal equations in at most n rows.
-function triangleRows({ R, z, used }, n, bw) {
-  const rows = [];
-  for (let k = 0; k < n; k++) if (used[k]) rows.push({ at: k, val: R.subarray(k * bw, (k + 1) * bw), rhs: z[k] });
-  return rows;
+// Least squares over rows that each touch `offsets` from a first unknown, by the
+// banded normal equations and one correction from the rows' own residuals, which
+// wins back the digits squaring loses. Forming them costs a row the square of its
+// terms and not of the bandwidth, so the same rows cost several times less than
+// by rotations.
+function bandedNormal(n, bw, offsets) {
+  return { n, bw, offsets, rows: [], A: new Float64Array(n * bw), b: new Float64Array(n) };
+}
+const copyNormal = (s) => ({ ...s, rows: s.rows.slice(), A: s.A.slice(), b: s.b.slice() });
+
+function addRows(sys, rows) {
+  const { bw, offsets, A, b } = sys, size = offsets.length;
+  const col = new Int32Array(size), val = new Float64Array(size);
+  for (const row of rows) {
+    let m = 0;
+    for (let i = 0; i < size; i++) {
+      const x = row.val[offsets[i]];
+      if (x !== 0) { col[m] = offsets[i]; val[m] = x; m++; }
+    }
+    for (let i = 0; i < m; i++) {
+      const x = val[i], o = (row.at + col[i]) * bw - col[i];
+      for (let j = i; j < m; j++) A[o + col[j]] += x * val[j];
+      b[row.at + col[i]] += x * row.rhs;
+    }
+    sys.rows.push(row);
+  }
+}
+
+// The upper Cholesky factor of the band, or null where a pivot is not positive.
+// Each row takes off the rows above it four at a time, which stores a fourth as
+// often as one at a time.
+function bandedCholesky({ n, bw, A }) {
+  const R = A.slice();
+  for (let k = 0; k < n; k++) {
+    const o = k * bw;
+    let p = Math.max(0, k - bw + 1);
+    for (; p + 3 < k; p += 4) {
+      // Row p + i starts `gap - i` terms in, so each later row reaches one further.
+      const gap = k - p, len = bw - gap;
+      const a = p * bw + gap, b = a + bw - 1, c = b + bw - 1, d = c + bw - 1;
+      const w = R[a], x = R[b], y = R[c], z = R[d];
+      if (w === 0 && x === 0 && y === 0 && z === 0) continue;
+      for (let t = 0; t < len; t++) R[o + t] -= w * R[a + t] + x * R[b + t] + y * R[c + t] + z * R[d + t];
+      R[o + len] -= x * R[b + len] + y * R[c + len] + z * R[d + len];
+      R[o + len + 1] -= y * R[c + len + 1] + z * R[d + len + 1];
+      R[o + len + 2] -= z * R[d + len + 2];
+    }
+    for (; p < k; p++) {
+      const gap = k - p, a = p * bw + gap, w = R[a];
+      if (w !== 0) for (let t = 0; t < bw - gap; t++) R[o + t] -= w * R[a + t];
+    }
+    if (!(R[o] > 0)) return null;
+    const d = Math.sqrt(R[o]);
+    R[o] = d;
+    for (let t = 1; t < bw; t++) R[o + t] /= d;
+  }
+  return R;
+}
+
+function choleskySolve(R, n, bw, rhs) {
+  const x = rhs.slice();
+  for (let k = 0; k < n; k++) {
+    const o = k * bw, v = (x[k] /= R[o]);
+    for (let t = 1; t < bw && k + t < n; t++) x[k + t] -= R[o + t] * v;
+  }
+  for (let k = n - 1; k >= 0; k--) {
+    const o = k * bw;
+    let v = x[k];
+    for (let t = 1; t < bw && k + t < n; t++) v -= R[o + t] * x[k + t];
+    x[k] = v / R[o];
+  }
+  return x;
+}
+
+function solveNormal(sys) {
+  const { n, bw, offsets, rows, b } = sys;
+  const R = bandedCholesky(sys);
+  if (!R) return null;
+  const x = choleskySolve(R, n, bw, b);
+  const rest = new Float64Array(n);
+  for (const row of rows) {
+    let miss = row.rhs;
+    for (const o of offsets) miss -= row.val[o] === 0 ? 0 : row.val[o] * x[row.at + o];
+    for (const o of offsets) if (row.val[o] !== 0) rest[row.at + o] += row.val[o] * miss;
+  }
+  const more = choleskySolve(R, n, bw, rest);
+  for (let k = 0; k < n; k++) x[k] += more[k];
+  return x.every(Number.isFinite) ? x : null;
 }
 
 function backSubstitute({ R, z, used }, n, bw) {
@@ -488,7 +611,7 @@ function derivativeFactors(knots, degree, count) {
  */
 export function g2CornerSolve(geometry, {
   degree = 7, count = 24, stations = null, energy = null, pull = 2, grade = null, margin = 0.01, loopSamples = 96,
-  convex = 4, convexWeight = 0.15, convexSamples = 48, holdIf = null,
+  convex = 4, convexWeight = 0.15, convexSamples = 48, holdIf = null, tame = null, turn = 0,
 } = {}) {
   if (!geometry?.ok) return { ok: false, reason: geometry?.reason || 'no corner geometry' };
   const { sides, n, radiusMax: r, vertex } = geometry;
@@ -497,7 +620,8 @@ export function g2CornerSolve(geometry, {
   const unequal = r > Math.min(...sides.map((s) => s.radius)) * (1 + 1e-6);
   const fair = energy ?? (unequal ? 1e-6 : 1e-5);
   const finer = grade ?? 5;
-  const e1 = unit(cross(Math.abs(n[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0], n));
+  const across = unit(cross(Math.abs(n[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0], n));
+  const e1 = add(mul(across, Math.cos(turn)), mul(cross(n, across), Math.sin(turn)));
   const e2 = cross(n, e1);
   const m = stations ?? 3 * count;
 
@@ -533,7 +657,7 @@ export function g2CornerSolve(geometry, {
   const knotsV = knotVector(count, degree, vertexUV.map((p) => p[1]), pull, ranges.map((g) => [...g.at[1], g.weight]));
 
   const N = count * count, bw = degree * count + degree + 1;
-  const rows = [];
+  let rows = [];
   const basisAt = (u, knots, order) => {
     const i = findSpan(count - 1, degree, u, knots);
     return { first: i - degree, d: dersBasisFuns(i, u, degree, order, knots) };
@@ -615,8 +739,11 @@ export function g2CornerSolve(geometry, {
   // positive eigenvalue (h grows along n, outward), a row asks for none in that
   // direction and the system is solved again.
   const loopXY = loopUV.map(toUV);
-  let triangle = bandedTriangle(rows, N, bw);
-  let h = backSubstitute(triangle, N, bw);
+  const offsets = [];
+  for (let a = 0; a <= degree; a++) for (let b = 0; b <= degree; b++) offsets.push(a * count + b);
+  const system = bandedNormal(N, bw, offsets);
+  addRows(system, rows);
+  let h = solveNormal(system);
   if (!h) return { ok: false, reason: 'the corner system is singular — use fewer control points or a longer setback' };
   if (convex > 0 && !geometry.mixed && (!holdIf || holdIf(faceOf(h).face))) {
     const at = [];
@@ -633,7 +760,7 @@ export function g2CornerSolve(geometry, {
       return x;
     };
     for (let round = 0; round < convex; round++) {
-      rows.length = 0;
+      rows = [];
       for (const [bu, bv] of at) {
         const [a, b, c] = second.map(([du, dv, k]) => k * read(bu, bv, du, dv));
         const top = (a + c) / 2 + Math.hypot((a - c) / 2, b);
@@ -643,11 +770,63 @@ export function g2CornerSolve(geometry, {
         row(bu, bv, [[2, 0, w * x * x * sx * sx], [1, 1, w * 2 * x * y * sx * sy], [0, 2, w * y * y * sy * sy]], 0);
       }
       if (!rows.length) break;
-      triangle = bandedTriangle(triangleRows(triangle, N, bw).concat(rows), N, bw);
-      const next = backSubstitute(triangle, N, bw);
+      addRows(system, rows);
+      const next = solveNormal(system);
       if (!next) break;
       h = next;
     }
+  }
+  if (tame) {
+    const { to, rounds = 12, weight = 0.1, samples = 96, dome = 0.15, band = 0.92, floor = 0.6 } = tame;
+    const at = [];
+    for (let i = 0; i <= samples; i++) {
+      for (let j = 0; j <= samples; j++) {
+        const u = i / samples, v = j / samples;
+        if (inLoop(u, v, loopXY)) at.push([basisAt(u, knotsU, 2), basisAt(v, knotsV, 2)]);
+      }
+    }
+    const read = (bu, bv, du, dv) => {
+      let x = 0;
+      for (let a = 0; a <= degree; a++) for (let b = 0; b <= degree; b++) x += bu.d[du][a] * bv.d[dv][b] * h[(bu.first + a) * count + bv.first + b];
+      return x;
+    };
+    // Every bend near the target or over it is pulled to no more than the band,
+    // which keeps one that has come down from springing back. The rounds stop once
+    // the sharpest sample has quit coming down, and the best round is kept.
+    let best = Infinity, bestH = h, stale = 0;
+    for (let round = 0; round <= rounds; round++) {
+      let top = 0;
+      rows = [];
+      for (const [bu, bv] of at) {
+        const hu = sx * read(bu, bv, 1, 0), hv = sy * read(bu, bv, 0, 1);
+        const a = sx * sx * read(bu, bv, 2, 0), b = sx * sy * read(bu, bv, 1, 1), c = sy * sy * read(bu, bv, 0, 2);
+        const E = 1 + hu * hu, F = hu * hv, G = 1 + hv * hv, W = Math.sqrt(1 + hu * hu + hv * hv);
+        const den = E * G - F * F, m = (a * G - 2 * b * F + c * E) / (2 * den), p = (a * c - b * b) / den;
+        const root = Math.sqrt(Math.max(0, m * m - p));
+        for (const l of [m + root, m - root]) {
+          const k = l / W;
+          const hollow = !geometry.mixed && k > 0.01;
+          top = Math.max(top, Math.abs(k));
+          if (!(Math.abs(k) > floor * to || hollow)) continue;
+          let x = -(b - l * F), y = a - l * E;
+          if (Math.hypot(x, y) < 1e-9 * (Math.abs(a) + Math.abs(c))) { x = c - l * G; y = -(b - l * F); }
+          const n2 = Math.sqrt(E * x * x + 2 * F * x * y + G * y * y);
+          if (!(n2 > 0)) continue;
+          x /= n2; y /= n2;
+          const w = hollow ? dome : weight;
+          row(bu, bv, [[2, 0, w * x * x * sx * sx], [1, 1, w * 2 * x * y * sx * sy], [0, 2, w * y * y * sy * sy]], hollow ? 0 : w * Math.sign(k) * Math.min(Math.abs(k), band * to) * W);
+        }
+      }
+      stale = top < 0.99 * best ? 0 : stale + 1;
+      if (top < best) { best = top; bestH = h; }
+      if (!rows.length || round === rounds || top <= 0.9 * to || (round > 5 && stale > 1)) break;
+      const held = copyNormal(system);
+      addRows(held, rows);
+      const next = solveNormal(held);
+      if (!next) break;
+      h = next;
+    }
+    h = bestH;
   }
   return faceOf(h);
 
@@ -824,6 +1003,18 @@ export function g2CornerBlendPeak(geometry, { samples = 64, strip = 0.1 } = {}) 
   return peak * geometry.radiusMax;
 }
 
+/* Where every rung above would bulge: face curves fitted to their ends
+   (faceFill 'fair') and the face faired down where it curves past `TAME` times
+   its blends. [setback, net, weight of the fairing against the excess, turn of
+   the height frame about n]: short setbacks and fine nets answer most, and the
+   turn sets the knot lines across the sides differently. A corner that no rung
+   above brought within `FAIR_WITHIN` of its blends is not retried. */
+const LADDER_FAIR = [
+  [0.35, 44, 0.03], [1, 44, 0.03], [0.5, 44, 0.1], [0.5, 36, 0.03], [0.3, 52, 0.03],
+  [0.4, 52, 0.03], [0.3, 56, 0.03], [0.3, 48, 0.03], [0.4, 52, 0.03, 0.8], [1, 36, 0.1],
+];
+const TAME = 1.15, FAIR_WITHIN = 2.5;
+
 // The six orders of three edges.
 const ORDERS = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
 const R0 = 10;
@@ -871,8 +1062,9 @@ function canonicalCorner(spec) {
   const scale = rMax / R0;
   return {
     key,
+    order,
     spec: {
-      ...spec, vertex: [0, 0, 0], edges: local, radii: order.map((i) => (radii[i] / rMax) * R0),
+      ...spec, plain: undefined, vertex: [0, 0, 0], edges: local, radii: order.map((i) => (radii[i] / rMax) * R0),
       setback: back ? order.map((i) => back[i]) : setback, length: length == null ? null : length / scale,
       concave: unlike ? order.map((i) => !!unlike[i]) : false,
       profile: two ? order.map((i) => cuts[i]) : cuts[0],
@@ -880,6 +1072,25 @@ function canonicalCorner(spec) {
     mirrored: det < 0,
     map: (x) => [0, 1, 2].map((k) => vertex[k] + scale * (x[0] * f0[k] + x[1] * f1[k] + x[2] * f2[k])),
   };
+}
+
+// The canonical face curves' handle pairs, by the caller's faces. Face i joins
+// edges i and i+1; a face the canonical order walks backward swaps its pair.
+function callerFills(fills, order) {
+  const out = [];
+  fills.forEach(([k0, k1], m) => {
+    const i = order[m], j = order[(m + 1) % 3];
+    if (j === (i + 1) % 3) out[i] = [k0, k1];
+    else out[j] = [k1, k0];
+  });
+  return out;
+}
+
+// Corners alike in all but place, turn, mirroring and size answer with the same
+// string; one solve serves them.
+export function g2CornerShape(spec) {
+  const { key, spec: canon } = canonicalCorner(spec);
+  return JSON.stringify([key, canon.profile]);
 }
 
 // The canonical face in the caller's frame. `flip` reverses the u direction,
@@ -903,29 +1114,31 @@ const SOLVED_MAX = 64;
 // One setback and net, tried. A rung is often on more than one ladder, so the
 // answers are kept; `grade` only counts where the radii differ.
 const tried = new Map();
-function solveRung(spec, setback, count, grade, peakCap, solve) {
+function solveRung(spec, setback, count, grade, peakCap, solve, tame) {
   const graded = spec.radii.some((x) => x !== spec.radii[0]) ? grade : null;
-  const key = JSON.stringify([spec, setback, count, graded, peakCap, solve]);
+  const key = JSON.stringify([spec, setback, count, graded, peakCap, solve, tame]);
   let hit = tried.get(key);
   if (hit) return hit;
-  hit = judgeRung(spec, setback, count, grade, peakCap, solve);
+  hit = judgeRung(spec, setback, count, grade, peakCap, solve, tame);
   tried.set(key, hit);
   if (tried.size > 4 * SOLVED_MAX) tried.delete(tried.keys().next().value);
   return hit;
 }
 
-function judgeRung(spec, setback, count, grade, peakCap, solve) {
-  const geometry = g2CornerGeometry({ ...spec, setback });
+function judgeRung(spec, setback, count, grade, peakCap, solve, tame) {
+  const geometry = g2CornerGeometry({ ...spec, setback, ...(tame ? { faceFill: 'fair' } : {}) });
   if (!geometry.ok) return { ok: false, reason: geometry.reason, final: true };
   // The dome is held only on a face that already meets its seams and is not
   // far past the bulge limit: holding costs several solves and mends neither.
   const blend = g2CornerBlendPeak(geometry), cap = peakCap * blend;
   const holdIf = (face) => measureG2Corner(face, geometry).pass && g2CornerPeakCurvature(face, geometry.radiusMax).peak <= 3 * Math.max(1, blend);
-  let built = g2CornerSolve(geometry, { grade, holdIf, ...solve, count });
+  // The fitted rounds hold the dome themselves, so none are spent on it first.
+  const held = tame ? { tame: { to: TAME * blend, weight: tame[0] }, turn: tame[1] ?? 0, convex: 0 } : {};
+  let built = g2CornerSolve(geometry, { grade, holdIf, ...solve, ...held, count });
   if (!built.ok) return { ok: false, reason: built.reason };
   let meter = measureG2Corner(built.face, geometry);
   // Where holding the dome costs the seams their G2, the unheld face may still pass.
-  if (!meter.pass && solve.convex !== 0 && !geometry.mixed) {
+  if (!meter.pass && solve.convex !== 0 && !geometry.mixed && !tame) {
     const free = g2CornerSolve(geometry, { grade, ...solve, count, convex: 0 });
     const read = free.ok ? measureG2Corner(free.face, geometry) : null;
     if (read?.pass) { built = free; meter = read; }
@@ -933,21 +1146,17 @@ function judgeRung(spec, setback, count, grade, peakCap, solve) {
   if (!meter.pass) {
     return { ok: false, reason: `the corner misses the G2 limits (curvature mismatch ${meter.curvature.toFixed(3)}, ${meter.normalDeg.toFixed(3)} degrees) — bring the three radii closer` };
   }
-  let { peak } = g2CornerPeakCurvature(built.face, geometry.radiusMax);
-  // A saddle, or a corner of two sections, peaks between the coarse samples by a
-  // hundredth: near the limit it is read again three times as finely.
-  const uneven = geometry.mixed || [spec.profile ?? 'smooth'].flat().some((x, _, all) => x !== all[0]);
-  if (uneven && peak <= cap && peak > 0.97 * cap) peak = g2CornerPeakCurvature(built.face, geometry.radiusMax, 240).peak;
+  const { peak } = g2CornerPeakCurvature(built.face, geometry.radiusMax);
   if (!(peak <= cap)) return { ok: false, over: peak / blend };
   // A corner of unlike edges is a saddle: it has no dome to fall short of.
   const dent = geometry.mixed ? 0 : g2CornerDent(built.face, geometry);
   if (!(dent <= G2_CORNER_LIMITS.dent)) {
     return { ok: false, reason: `the corner would dent (${(dent * 100).toFixed(1)}% of the smallest radius, limit ${G2_CORNER_LIMITS.dent * 100}%) — bring the three radii closer` };
   }
-  return { ok: true, face: built.face, meter, peak, blendPeak: blend, dent, setback, count };
+  return { ok: true, face: built.face, meter, peak, blendPeak: blend, dent, setback, count, fills: tame ? geometry.fills : null };
 }
 
-function solveCanonical(spec, ladder, peakCap, solve) {
+function solveCanonical(spec, ladder, peakCap, solve, fair) {
   let why = null, least = Infinity;
   const rungs = ladder.slice();
   for (let i = 0; i < rungs.length; i++) {
@@ -960,27 +1169,54 @@ function solveCanonical(spec, ladder, peakCap, solve) {
     if (ladder === LADDER && rungs.length === ladder.length) rungs.splice(i + 1, 0, ...LADDER_BULGE);
   }
   if (least === Infinity) return { ok: false, reason: why };
+  if (least <= FAIR_WITHIN) {
+    for (const [setback, count, ...tame] of fair) {
+      const hit = solveRung(spec, setback, count, undefined, peakCap, solve, tame);
+      if (hit.ok) return hit;
+      if (hit.over !== undefined) least = Math.min(least, hit.over);
+    }
+  }
   const change = spec.radii.every((x) => x === spec.radii[0]) ? 'keep the standard corner' : 'bring the three radii closer';
   return { ok: false, reason: `the corner would bulge (${(Math.ceil(least * 100) / 100).toFixed(2)} times its blends' curvature, limit ${peakCap}) — ${change}` };
 }
 
 /* Corners no setback or net has closed, over dihedrals of 20 to 170 degrees,
    both profiles and radius ratios to 8:1: faces meeting under 39 degrees; up to
-   45.5 degrees three equal rounds, whose every face curves past the bulge limit,
-   or a round of half the largest radius or less on that sharp edge. Refused
+   45.5 degrees a round of half the largest radius or less on that sharp edge. Refused
    before any solve, which would spend some twenty seconds to say so. */
 function tooSharp({ dihedral, radii }) {
   const rMax = Math.max(...radii);
-  const equal = radii.every((r) => r > rMax * (1 - 1e-9));
-  if (dihedral.some((deg) => deg < 39 || (equal && deg <= 45.5))) return 'the faces meet too sharply for a G2 corner — keep the standard corner';
+  if (dihedral.some((deg) => deg < 39)) return 'the faces meet too sharply for a G2 corner — keep the standard corner';
   if (dihedral.some((deg, i) => deg <= 45.5 && radii[i] <= rMax / 2)) return 'the small radius sits on a sharp edge — bring the three radii closer';
   return null;
+}
+
+/* A quick reading for a sharp corner far past any rung's reach: one coarse net at
+   each of three setbacks, a fraction of a second against the ladder's several.
+   The least of the three over the blends' peak has been 18 at most on a corner
+   that goes on to build. */
+const FAR_SHARP = 50, FAR_OVER = 22;
+const farRead = new Map();
+function farOver(spec) {
+  const key = JSON.stringify([spec.edges, spec.radii, spec.profile, spec.concave]);
+  let far = farRead.get(key);
+  if (far !== undefined) return far;
+  far = [1, 0.5, 0.25].every((setback) => {
+    const geometry = g2CornerGeometry({ ...spec, setback, faceFill: undefined });
+    if (!geometry.ok) return true;
+    const built = g2CornerSolve(geometry, { count: 32, convex: 0 });
+    return built.ok && g2CornerPeakCurvature(built.face, geometry.radiusMax, 40).peak > FAR_OVER * g2CornerBlendPeak(geometry);
+  });
+  farRead.set(key, far);
+  if (farRead.size > SOLVED_MAX) farRead.delete(farRead.keys().next().value);
+  return far;
 }
 
 /**
  * A corner face that reads within the G2 limits on every seam without bulging or denting,
  * or a refusal. A `setback` in `spec` (one number, or one per edge) is kept and
- * only the net is refined. The face may curve `peakCap` times as hard as the
+ * only the net is refined. A `plain` spec stops before the fitted face curves,
+ * whose rungs are the slow ones. The face may curve `peakCap` times as hard as the
  * sharpest curvature measured on its three blends beside it, and no harder.
  *
  * `concave` marks the concave edges, one flag or one per edge. All three give
@@ -993,16 +1229,24 @@ export function g2CornerPatch(spec, { ladder: given = null, peakCap = G2_CORNER_
   const probe = g2CornerGeometry({ ...spec, setback: spec.setback ?? 1 });
   if (!probe.ok) return { ok: false, reason: probe.reason };
   // A caller trying its own ladder or solver settings is not held to the bound.
-  const sharp = !given && peakCap === G2_CORNER_LIMITS.bulge && !Object.keys(solve).length ? tooSharp(probe) : null;
+  const standard = !given && peakCap === G2_CORNER_LIMITS.bulge && !Object.keys(solve).length;
+  const sharp = standard ? tooSharp(probe) : null;
   if (sharp) return { ok: false, reason: sharp };
   const canon = canonicalCorner(spec);
+  if (standard && !mixed && spec.faceFill === undefined && Math.min(...probe.dihedral) <= FAR_SHARP && farOver(canon.spec)) {
+    const change = spec.radii.every((x) => x === spec.radii[0]) ? 'keep the standard corner' : 'bring the three radii closer';
+    return { ok: false, reason: `the corner would bulge far past its blends' curvature (limit ${peakCap}) — ${change}` };
+  }
   const ladder = given ?? (spec.setback == null ? (mixed ? LADDER_MIXED : LADDER)
     : [[24], [32], [36, 8], [44]].map(([count, grade]) => [canon.spec.setback, count, grade]));
-  const key = JSON.stringify([canon.key, canon.spec.profile, canon.spec.setback, canon.spec.faceFill, canon.spec.length, ladder, peakCap, solve]);
+  // A caller's own ladder, face curves or solver settings are solved as asked.
+  const fair = given || spec.plain || spec.faceFill !== undefined || peakCap !== G2_CORNER_LIMITS.bulge || Object.keys(solve).length ? []
+    : spec.setback == null ? LADDER_FAIR : [[canon.spec.setback, 44, 0.03], [canon.spec.setback, 36, 0.1]];
+  const key = JSON.stringify([canon.key, canon.spec.profile, canon.spec.setback, canon.spec.faceFill, canon.spec.length, ladder, fair, peakCap, solve]);
   let hit = solved.get(key);
   const cached = !!hit;
   if (hit) solved.delete(key);
-  else hit = solveCanonical(canon.spec, ladder, peakCap, solve);
+  else hit = solveCanonical(canon.spec, ladder, peakCap, solve, fair);
   solved.set(key, hit);
   if (solved.size > SOLVED_MAX) solved.delete(solved.keys().next().value);
   if (!hit.ok) return { ok: false, reason: hit.reason };
@@ -1010,31 +1254,82 @@ export function g2CornerPatch(spec, { ladder: given = null, peakCap = G2_CORNER_
     ...hit,
     cached,
     face: placeFace(hit.face, canon.map, canon.mirrored !== (!mixed && !!concave[0])),
-    geometry: g2CornerGeometry({ ...spec, setback: spec.setback ?? hit.setback }),
+    geometry: g2CornerGeometry({ ...spec, setback: spec.setback ?? hit.setback, ...(hit.fills ? { faceFill: callerFills(hit.fills, canon.order) } : {}) }),
   };
 }
 
 /**
- * The largest principal curvature inside the trimmed face, times r, and the
- * smallest (negative where the face saddles).
+ * The largest principal curvature on the trimmed face, times r, and the
+ * smallest (negative where the face saddles). A grid of `samples` each way and
+ * the trim loop at the same spacing find the neighborhoods; each of the sharpest
+ * is then searched finer until the reading settles, since a peak between two
+ * grid lines reads low.
  */
 export function g2CornerPeakCurvature(face, r, samples = 80) {
-  let peak = 0, least = 0;
+  let least = 0;
+  const loop = face.trimLoop;
+  const read = (u, v) => {
+    const d = surfaceDerivs2(face.srf, u, v);
+    const N = unit(cross(d.Su, d.Sv));
+    if (!N) return 0;
+    const E = dot(d.Su, d.Su), F = dot(d.Su, d.Sv), G = dot(d.Sv, d.Sv);
+    // Sign the curvature positive where the face is convex toward its normal's back.
+    const L = -dot(d.Suu, N), M = -dot(d.Suv, N), P = -dot(d.Svv, N);
+    const den = E * G - F * F;
+    const H = (E * P - 2 * F * M + G * L) / (2 * den), K = (L * P - M * M) / den;
+    const s = Math.sqrt(Math.max(0, H * H - K));
+    least = Math.min(least, r * (H - s));
+    return r * Math.max(Math.abs(H + s), Math.abs(H - s));
+  };
+  const step = 1 / samples, found = [];
   for (let i = 0; i <= samples; i++) {
     for (let j = 0; j <= samples; j++) {
-      const u = i / samples, v = j / samples;
-      if (!inLoop(u, v, face.trimLoop)) continue;
-      const d = surfaceDerivs2(face.srf, u, v);
-      let N = unit(cross(d.Su, d.Sv));
-      const E = dot(d.Su, d.Su), F = dot(d.Su, d.Sv), G = dot(d.Sv, d.Sv);
-      // Sign the curvature positive where the face is convex toward its normal's back.
-      const L = -dot(d.Suu, N), M = -dot(d.Suv, N), P = -dot(d.Svv, N);
-      const den = E * G - F * F;
-      const H = (E * P - 2 * F * M + G * L) / (2 * den), K = (L * P - M * M) / den;
-      const s = Math.sqrt(Math.max(0, H * H - K));
-      peak = Math.max(peak, r * Math.max(Math.abs(H + s), Math.abs(H - s)));
-      least = Math.min(least, r * (H - s));
+      const u = i * step, v = j * step;
+      if (inLoop(u, v, loop)) found.push([read(u, v), u, v]);
     }
+  }
+  for (let k = 0; k < loop.length; k++) {
+    const p = loop[k], q = loop[(k + 1) % loop.length];
+    const n = Math.max(1, Math.ceil(Math.hypot(q[0] - p[0], q[1] - p[1]) / step));
+    for (let i = 0; i < n; i++) {
+      const u = p[0] + ((q[0] - p[0]) * i) / n, v = p[1] + ((q[1] - p[1]) * i) / n;
+      found.push([read(u, v), u, v]);
+    }
+  }
+  found.sort((p, q) => q[0] - p[0]);
+  const seeds = [];
+  for (const x of found) {
+    if (seeds.length >= 24) break;
+    if (seeds.every((y) => Math.hypot(x[1] - y[1], x[2] - y[2]) > 2 * step)) seeds.push(x);
+  }
+  // Points just outside the loop by this much in (u, v) are on the face's edge.
+  const near = 1e-3 * step;
+  const held = (u, v) => {
+    if (inLoop(u, v, loop)) return [u, v];
+    let best = null, least2 = Infinity;
+    for (let k = 0; k < loop.length; k++) {
+      const p = loop[k], q = loop[(k + 1) % loop.length], dx = q[0] - p[0], dy = q[1] - p[1];
+      const t = Math.max(0, Math.min(1, ((u - p[0]) * dx + (v - p[1]) * dy) / (dx * dx + dy * dy || 1)));
+      const x = p[0] + dx * t, y = p[1] + dy * t, d = Math.hypot(u - x, v - y);
+      if (d < least2) { least2 = d; best = [x, y]; }
+    }
+    return least2 <= 1.5 * step ? best : null;
+  };
+  let peak = found.length ? found[0][0] : 0;
+  for (let [best, u, v] of seeds) {
+    // Climb: a fan of steps around the best point, pulled back onto the face's
+    // edge where it leaves, halved when none is higher.
+    for (let h = step, moves = 0; h > near && moves < 200; moves++) {
+      let next = null;
+      for (let k = 0; k < 8; k++) {
+        const at = held(u + h * Math.cos((k * Math.PI) / 4), v + h * Math.sin((k * Math.PI) / 4));
+        if (!at || at[0] < 0 || at[0] > 1 || at[1] < 0 || at[1] > 1) continue;
+        const got = read(at[0], at[1]);
+        if (got > best) { best = got; next = at; }
+      }
+      if (next) [u, v] = next; else h /= 2;
+    }
+    peak = Math.max(peak, best);
   }
   return { peak, least };
 }

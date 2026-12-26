@@ -95,9 +95,13 @@ export function unframeFaces(list, unit, homes, from = null) {
   });
 }
 
-/** A Brep the sew has just built, brought out of the frame where it stands. */
-export function unframeBrep(brep, unit, from = null) {
-  if ((unit !== 1 || from) && brep) for (const v of brep.vertices.values()) if (v.point) v.point = framePoint(v.point, unit, from);
+/** A Brep the sew has just built, brought out of the frame where it stands: its corners, and each face's surface by way of `homes`. */
+export function unframeBrep(brep, unit, from = null, homes = []) {
+  if ((unit === 1 && !from) || !brep) return brep;
+  for (const v of brep.vertices.values()) if (v.point) v.point = framePoint(v.point, unit, from);
+  const faces = brep.shells.flatMap((s) => s.faces).filter((f) => f.surface);
+  const out = unframeFaces(faces.map((f) => ({ srf: f.surface })), unit, homes, from);
+  faces.forEach((f, i) => { f.surface = out[i].srf; });
   return brep;
 }
 

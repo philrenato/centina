@@ -1,0 +1,51 @@
+diff --git a/src/bindings/bnd_brep.cpp b/src/bindings/bnd_brep.cpp
+--- a/src/bindings/bnd_brep.cpp
++++ b/src/bindings/bnd_brep.cpp
+@@ -436,7 +436,23 @@
+ }
+ 
+ //////////////////////////////////////////////////////////////////////////////
++
++#if defined(ON_WASM_COMPILE)
++emscripten::val BND_BrepFace::GetPerFaceColor() const
++{
++  if (nullptr == m_brepface || ON_Color::UnsetColor == m_brepface->PerFaceColor())
++    return emscripten::val::null();
++  return ON_Color_to_Binding(m_brepface->PerFaceColor());
++}
+ 
++void BND_BrepFace::SetPerFaceColor(emscripten::val color)
++{
++  if (nullptr == m_brepface) return;
++  if (color.isNull() || color.isUndefined()) m_brepface->ClearPerFaceColor();
++  else m_brepface->SetPerFaceColor(Binding_to_ON_Color(color));
++}
++#endif
++
+ BND_BrepLoopList BND_BrepFace::GetLoops() const
+ {
+   return BND_BrepLoopList(m_brepface, m_component_ref);
+@@ -847,6 +863,7 @@
+     .function("setMesh", &BND_BrepFace::SetMesh, allow_raw_pointers())
+     .property("orientationIsReversed", &BND_BrepFace::GetOrientationIsReversed, &BND_BrepFace::SetOrientationIsReversed)
+     .property("loops", &BND_BrepFace::GetLoops)
++    .property("perFaceColor", &BND_BrepFace::GetPerFaceColor, &BND_BrepFace::SetPerFaceColor)
+     .function("outerLoop", &BND_BrepFace::OuterLoop, allow_raw_pointers())
+     ;
+ 
+diff --git a/src/bindings/bnd_brep.h b/src/bindings/bnd_brep.h
+--- a/src/bindings/bnd_brep.h
++++ b/src/bindings/bnd_brep.h
+@@ -249,6 +249,12 @@
+   class BND_Mesh* GetMesh(ON::mesh_type mt);
+   //bool SetMesh(MeshType meshType, Mesh mesh)
+   bool SetMesh(const class BND_Mesh* m, ON::mesh_type mt);
++#if defined(ON_WASM_COMPILE)
++  // The face's own display color as {r,g,b,a}, or null when it has none; setting null clears it.
++  // Only version 7 and later archives hold it.
++  emscripten::val GetPerFaceColor() const;
++  void SetPerFaceColor(emscripten::val color);
++#endif
+   //int[] AdjacentEdges()
+   //int[] AdjacentFaces()
+ 

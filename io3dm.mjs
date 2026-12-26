@@ -510,7 +510,21 @@ function spansSurface(face, points, tolerance) {
   const reach = Math.hypot(...[0, 1, 2].map((k) => Math.max(...points.map((p) => p[k])) - Math.min(...points.map((p) => p[k]))));
   return size <= reach + 10 * (tolerance || 0);
 }
-export function faceTrimLoopsFromRhino(brep, face, tolerance) {
+// How far the file records each vertex standing off the edges that end on it, by edge index.
+const cornerTolerances = new WeakMap();
+function cornerToleranceOf(brep, edgeIndex) {
+  let at = cornerTolerances.get(brep);
+  if (!at) {
+    cornerTolerances.set(brep, at = new Map());
+    const vertices = brep.vertices?.();
+    for (let i = 0; i < (vertices?.count || 0); i++) {
+      const v = vertices.get(i), own = v.tolerance;
+      if (own > 0) for (const e of v.edgeIndices || []) at.set(e, Math.max(at.get(e) || 0, own));
+    }
+  }
+  return at.get(edgeIndex) || 0;
+}
+export function faceTrimLoopsFromRhino(brep, face, tolerance, withFine = false) {
   const loops = face.loops;
   if (!loops || typeof loops.count !== 'number') return null;
   const edges = brep.edges();
@@ -524,7 +538,7 @@ export function faceTrimLoopsFromRhino(brep, face, tolerance) {
     const polyline = [];
     const parts = [];
     const used = new Set();
-    let readable = true, traced = true, seam = false, loosest = 0;
+    let readable = true, traced = true, seam = false, loosest = 0, corner = 0;
     for (let j = 0; j < trims.count; j++) {
       const trim = trims.get(j);
       const flat = typeof trim.uvSamples === 'function' ? trim.uvSamples(32) : [];
@@ -547,8 +561,14 @@ export function faceTrimLoopsFromRhino(brep, face, tolerance) {
       }
       catch (e) { readable = `an edge could not be read (${(e && e.message) || e})`; break; }
       if (!pts) { readable = 'an edge is too long for the file tolerance to be sampled'; break; }
-      parts.push({ points: pts, uv, ...(own ? { tolerance: own } : {}) });
+      // The same edge at half the tolerance, for a solid that does not close on
+      // these: each face draws its own straight step in (u,v) between two
+      // samples, and the two have to stay within the tolerance of one another.
+      let fine = null;
+      if (withFine) { try { fine = sampleRhinoEdge(edges.get(trim.edgeIndex), !!trim.isReversed, tolerance / 2); } catch { fine = null; } }
+      parts.push({ points: pts, uv, ...(fine && fine.length > pts.length ? { fine } : {}), ...(own ? { tolerance: own } : {}) });
       loosest = Math.max(loosest, own);
+      corner = Math.max(corner, cornerToleranceOf(brep, trim.edgeIndex));
       // Drop the joint duplicate: consecutive trims share a vertex, and two
       // edges' own ends meet there only to within the file's tolerance. Keeping
       // both leaves a segment shorter than that tolerance, pointing anywhere,
@@ -565,7 +585,7 @@ export function faceTrimLoopsFromRhino(brep, face, tolerance) {
     // word. On a sliver thinner than the tolerance it spans the whole surface, and
     // whole is what the face is.
     if (polyline.length < 3 && kind === 'outer' && !spansSurface(face, polyline, tolerance)) out.push({ kind, polyline: [], unread: 'its edges come to fewer than three places' });
-    if (polyline.length >= 3) out.push({ kind, polyline, ...(traced ? { trims: parts } : {}), ...(seam ? { seam } : {}), ...(loosest ? { tolerance: loosest } : {}) });
+    if (polyline.length >= 3) out.push({ kind, polyline, ...(traced ? { trims: parts } : {}), ...(seam ? { seam } : {}), ...(loosest ? { tolerance: loosest } : {}), ...(corner ? { cornerTolerance: corner } : {}) });
   }
   return out.length ? out : null;
 }
@@ -977,7 +997,18 @@ export function trimmedSurfaceToRhinoBrep(rhino, obj, tolerance) {
 // at a corner must reference one vertex or the brep is not closed there.
 // Matched by position within tolerance, because that is what "the same
 // corner" means after two independent fits have each landed on it.
-export function brepRecordToRhino(rhino, record, tolerance) {
+// A face's own color is '#rrggbb' here and per-face color in the file (version 7 and later archives).
+function faceColorToRhino(brep, fi, hex) {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(String(hex).slice(i, i + 2), 16));
+  if ([r, g, b].every(Number.isFinite)) brep.faces().get(fi).perFaceColor = { r, g, b, a: 255 };
+}
+function faceColorFromRhino(face) {
+  const c = face.perFaceColor;
+  return c ? `#${[c.r, c.g, c.b].map((v) => v.toString(16).padStart(2, '0')).join('')}` : null;
+}
+
+// `objectColor` ('#rrggbb' or null) is what the object's uncolored faces show: a face of that color carries none.
+export function brepRecordToRhino(rhino, record, tolerance, objectColor = null) {
   if (!record || !record.ok || !record.faces || !record.faces.length) return null;
   const tol = Number.isFinite(tolerance) && tolerance > 0 ? tolerance : 1e-3;
   const brep = new rhino.Brep();
@@ -1037,6 +1068,7 @@ export function brepRecordToRhino(rhino, record, tolerance) {
   for (const f of record.faces) {
     const fi = brep.newFace(surfaceIndex[f.surfaceIndex]);
     if (fi < 0) return { brep: null, log: 'a face was refused' };
+    if (f.color && String(f.color).toLowerCase() !== objectColor) faceColorToRhino(brep, fi, f.color);
     for (const loop of f.loops) {
       const li = brep.newLoop(fi, loop.loopType === 'inner' ? 2 : 1);
       if (li < 0) return { brep: null, log: 'a loop was refused' };
@@ -1575,11 +1607,13 @@ export function exportDocument(rhino, payload, { tessellateBrep = null } = {}) {
       // as `fallback` and a rejected join degrades to them: worse, named, and
       // still every face in the file. Without the fallback a validator refusal
       // would write nothing for the object.
-      let built = brepRecordToRhino(rhino, obj.record, payload.tolerance);
+      const shownColor = obj.material?.color ? String(obj.material.color).toLowerCase()
+        : obj.color ? `#${[obj.color.r, obj.color.g, obj.color.b].map((v) => v.toString(16).padStart(2, '0')).join('')}` : null;
+      let built = brepRecordToRhino(rhino, obj.record, payload.tolerance, shownColor);
       // `recordSplit` is the same solid with each face in the pieces it was sewn as: still one joined
       // solid when OpenNURBS refuses a face joined from its pieces, and named as written that way.
       if (!(built && built.brep) && obj.recordSplit) {
-        const again = brepRecordToRhino(rhino, obj.recordSplit, payload.tolerance);
+        const again = brepRecordToRhino(rhino, obj.recordSplit, payload.tolerance, shownColor);
         if (again && again.brep) {
           split.push({ name: obj.name || null, why: built ? built.log.split('\n')[0] : 'could not be built' });
           built = again;
@@ -1593,6 +1627,7 @@ export function exportDocument(rhino, payload, { tessellateBrep = null } = {}) {
         for (const face of obj.fallback || []) {
           const fb = trimmedSurfaceToRhinoBrep(rhino, face, payload.tolerance);
           if (fb && fb.brep) {
+            if (face.faceColor) faceColorToRhino(fb.brep, 0, face.faceColor);
             const fattrs = new rhino.ObjectAttributes();
             if (face.name) fattrs.name = face.name;
             fattrs.layerIndex = attrs.layerIndex;
@@ -2089,7 +2124,8 @@ export function importDocument(rhino, bytes) {
       if (faceCount === 1 && geo.isSurface) {
         const face = faces.get(0);
         const ns = face.underlyingSurface().toNurbsSurface();
-        objects.push({ kind: 'surface', layerId, name, color: objColor, ...surfaceFromRhino(ns) });
+        const faceColor = faceColorFromRhino(face);
+        objects.push({ kind: 'surface', layerId, name, color: objColor, ...surfaceFromRhino(ns), ...(faceColor ? { faceColor } : {}) });
       } else {
         /* A multi-face brep is one object. The faces convert one at a time,
            each carrying the index of the brep it came from (`brepGroup`), and
@@ -2105,8 +2141,9 @@ export function importDocument(rhino, bytes) {
             const face = faces.get(f);
             const ns = face.underlyingSurface().toNurbsSurface();
             const panelName = name ? `${name} face ${f + 1}` : null;
-            const trimEdges3d = faceTrimLoopsFromRhino(geo, face, tolerance);
-            objects.push({ kind: 'surface', layerId, name: panelName, color: objColor, ...surfaceFromRhino(ns), trimEdges3d,
+            const trimEdges3d = faceTrimLoopsFromRhino(geo, face, tolerance, !!geo.isSolid);
+            const faceColor = faceColorFromRhino(face);
+            objects.push({ kind: 'surface', layerId, name: panelName, color: objColor, ...surfaceFromRhino(ns), trimEdges3d, ...(faceColor ? { faceColor } : {}),
               brepGroup, brepName: name || null, brepIsSolid: !!geo.isSolid, brepFaceCount: faceCount });
           } catch (err) {
             anyFaceFailed = true;
@@ -2145,7 +2182,7 @@ export function importDocument(rhino, bytes) {
     // Without its geometry there is nothing to write back: named, never silently dropped.
     else if (passenger) skipped.push({ name, objectType: unread || 'Text dot' });
     // Once per file object, on its first record; a dimension is rebuilt from its recipe, its style living in the document.
-    if (asFiled && objects.length > objectsBefore && objects[objectsBefore].kind !== 'dimension') objects[objectsBefore].kept = { geo: asFiled, mm: mmPerUnit };
+    if (asFiled && objects.length > objectsBefore && objects[objectsBefore].kind !== 'dimension') objects[objectsBefore].kept = { geo: asFiled, mm: mmPerUnit, ...(objects.slice(objectsBefore).some((o) => o.faceColor) ? { inked: true } : {}) };
     if (item.block && objects.length > objectsBefore) objects[objectsBefore].block = item.block;
     if (groups.length) for (let k = objectsBefore; k < objects.length; k++) objects[k].groups = groups;
     const extra = extraAttributesOf(rhino, attrs, plain);

@@ -14,11 +14,17 @@
 // A flat face needs none of that: its 3D outline gives both numbers exactly.
 
 import { surfacePointAndPartials, surfacePoint } from './surface.mjs';
+import { findSpan, dersBasisFunsInto } from './basis.mjs';
 import { add, cross, dot, length, scale, sub } from './vec3.mjs';
 
 // Five-point Gauss rule on 0..1.
 const GAUSS_X = [0.04691007703066802, 0.23076534494715845, 0.5, 0.7692346550528415, 0.953089922969332];
 const GAUSS_W = [0.11846344252809454, 0.23931433524968324, 0.28444444444444444, 0.23931433524968324, 0.11846344252809454];
+// The three-point rule, for a step short beside its span: its error falls with the
+// seventh power of the step, and an outline is mostly such steps.
+const SHORT_X = [0.1127016653792583, 0.5, 0.8872983346207417];
+const SHORT_W = [0.2777777777777778, 0.4444444444444444, 0.2777777777777778];
+const SHORT = 1 / 16; // of the narrowest span
 
 function distinctKnots(knots) {
   const out = [knots[0]];
@@ -86,6 +92,71 @@ function windingArea(loop) {
   return s / 2;
 }
 
+// (u, v) => the integrals of P . N / 3 and of N from the u edge to u at v, left in
+// `row`. The net is contracted by v's basis once for all the points along u, and
+// the basis at a whole span's points is the same at every v, so it is kept.
+function integralAlongU(srf, ku, row) {
+  const { degU: p, degV: q, knotsU: U, knotsV: V, ctrlNet: net } = srf;
+  const rows = (n) => [new Array(n + 1), new Array(n + 1)];
+  const atV = rows(q), part = rows(p), whole = [];
+  // For each row of the net along u: x, y, z, w of the homogeneous point, then of
+  // its v derivative.
+  const C = new Float64Array(net.length * 8), made = new Int32Array(net.length);
+  let stamp = 0, j0 = 0;
+  const contract = (i) => {
+    let x = 0, y = 0, z = 0, w = 0, dx = 0, dy = 0, dz = 0, dw = 0;
+    for (let l = 0; l <= q; l++) {
+      const cp = net[i][j0 - q + l], h = cp[3], N = atV[0][l], D = atV[1][l], X = cp[0] * h, Y = cp[1] * h, Z = cp[2] * h;
+      x += N * X; y += N * Y; z += N * Z; w += N * h;
+      dx += D * X; dy += D * Y; dz += D * Z; dw += D * h;
+    }
+    const o = i * 8;
+    C[o] = x; C[o + 1] = y; C[o + 2] = z; C[o + 3] = w; C[o + 4] = dx; C[o + 5] = dy; C[o + 6] = dz; C[o + 7] = dw;
+    made[i] = stamp;
+  };
+  const at = (i0, basis, c) => {
+    const N = basis[0], D = basis[1];
+    let x = 0, y = 0, z = 0, w = 0, ux = 0, uy = 0, uz = 0, uw = 0, vx = 0, vy = 0, vz = 0, vw = 0;
+    for (let k = 0; k <= p; k++) {
+      const i = i0 - p + k;
+      if (made[i] !== stamp) contract(i);
+      const o = i * 8, n = N[k], d = D[k];
+      x += n * C[o]; y += n * C[o + 1]; z += n * C[o + 2]; w += n * C[o + 3];
+      ux += d * C[o]; uy += d * C[o + 1]; uz += d * C[o + 2]; uw += d * C[o + 3];
+      vx += n * C[o + 4]; vy += n * C[o + 5]; vz += n * C[o + 6]; vw += n * C[o + 7];
+    }
+    const px = x / w, py = y / w, pz = z / w;
+    const ax = (ux - uw * px) / w, ay = (uy - uw * py) / w, az = (uz - uw * pz) / w;
+    const bx = (vx - vw * px) / w, by = (vy - vw * py) / w, bz = (vz - vw * pz) / w;
+    const nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+    row[0] += c * (px * nx + py * ny + pz * nz) / 3; row[1] += c * nx; row[2] += c * ny; row[3] += c * nz;
+  };
+  const basisAt = (u, out) => {
+    const i0 = findSpan(net.length - 1, p, u, U);
+    dersBasisFunsInto(i0, u, p, 1, U, out);
+    return i0;
+  };
+  return (u, v) => {
+    row[0] = row[1] = row[2] = row[3] = 0;
+    stamp++;
+    j0 = findSpan(net[0].length - 1, q, v, V);
+    dersBasisFunsInto(j0, v, q, 1, V, atV);
+    for (let s = 0; s + 1 < ku.length && ku[s] < u; s++) {
+      const a = ku[s];
+      if (ku[s + 1] <= u) {
+        const w = ku[s + 1] - a;
+        const kept = whole[s] ??= GAUSS_X.map((x) => { const basis = rows(p); return { i0: basisAt(a + w * x, basis), basis }; });
+        for (let g = 0; g < 5; g++) at(kept[g].i0, kept[g].basis, w * GAUSS_W[g]);
+      } else {
+        const w = u - a, short = w <= (ku[s + 1] - a) * SHORT;
+        const X = short ? SHORT_X : GAUSS_X, W = short ? SHORT_W : GAUSS_W;
+        for (let g = 0; g < X.length; g++) at(basisAt(a + w * X[g], part), part, w * W[g]);
+      }
+    }
+    return row;
+  };
+}
+
 /**
  * { volume, vector } of one face, positive along the surface's own Su x Sv
  * whichever way its loops are wound. `outer` null means the whole domain.
@@ -102,27 +173,19 @@ export function faceFlux(srf, outer = null, holes = []) {
     return { volume: dot(plane.point, vector) / 3, vector };
   }
   // Five Gauss points are exact for a polynomial span and short of it for a
-  // rational one (a quarter circle), whose spans are taken in halves.
-  const w0 = srf.ctrlNet[0][0][3];
-  const rational = srf.ctrlNet.some((r) => r.some((p) => p[3] !== w0));
-  const spans = (k) => distinctKnots(k).flatMap((x, i, all) => (rational && i ? [(all[i - 1] + x) / 2, x] : [x]));
-  const ku = spans(srf.knotsU), kv = spans(srf.knotsV);
+  // rational one (a quarter circle), whose spans are taken in halves. A direction
+  // is rational only if the weights change along it: a cylinder's rulings do not.
+  const net = srf.ctrlNet;
+  const spans = (k, halve) => distinctKnots(k).flatMap((x, i, all) => (halve && i ? [(all[i - 1] + x) / 2, x] : [x]));
+  const ku = spans(srf.knotsU, net.some((r) => r.some((p, j) => p[3] !== net[0][j][3])));
+  const kv = spans(srf.knotsV, net.some((r) => r.some((p) => p[3] !== r[0][3])));
   const uLo = ku[0];
   let volume = 0;
   const vector = [0, 0, 0];
   const row = [0, 0, 0, 0];
-  const along = (u, v) => {
-    row[0] = row[1] = row[2] = row[3] = 0;
-    for (let s = 0; s + 1 < ku.length && ku[s] < u; s++) {
-      const a = ku[s], w = Math.min(ku[s + 1], u) - a;
-      for (let g = 0; g < 5; g++) {
-        const e = surfacePointAndPartials(srf, a + w * GAUSS_X[g], v);
-        const n = cross(e.su, e.sv), c = w * GAUSS_W[g];
-        row[0] += c * dot(e.point, n) / 3; row[1] += c * n[0]; row[2] += c * n[1]; row[3] += c * n[2];
-      }
-    }
-    return row;
-  };
+  const along = integralAlongU(srf, ku, row);
+  const narrowest = (k) => k.reduce((least, x, i) => (i ? Math.min(least, x - k[i - 1]) : least), Infinity);
+  const shortU = narrowest(ku) * SHORT, shortV = narrowest(kv) * SHORT;
   for (const loop of loops) {
     for (let i = 0; i < loop.length; i++) {
       const p = loop[i], q = loop[(i + 1) % loop.length];
@@ -133,12 +196,14 @@ export function faceFlux(srf, outer = null, holes = []) {
       for (const k of kv) { const t = (k - p[1]) / dv; if (t > 1e-9 && t < 1 - 1e-9) cuts.push(t); }
       if (Math.abs(du) > 1e-14) for (const k of ku) { const t = (k - p[0]) / du; if (t > 1e-9 && t < 1 - 1e-9) cuts.push(t); }
       cuts.sort((x, y) => x - y);
+      const short = Math.abs(du) <= shortU && Math.abs(dv) <= shortV;
+      const X = short ? SHORT_X : GAUSS_X, W = short ? SHORT_W : GAUSS_W;
       for (let c = 0; c + 1 < cuts.length; c++) {
         const t0 = cuts[c], w = cuts[c + 1] - t0;
-        for (let g = 0; g < 5; g++) {
-          const t = t0 + w * GAUSS_X[g];
+        for (let g = 0; g < X.length; g++) {
+          const t = t0 + w * X[g];
           const r = along(p[0] + du * t, Math.max(kv[0], Math.min(kv[kv.length - 1], p[1] + dv * t)));
-          const k = dv * w * GAUSS_W[g];
+          const k = dv * w * W[g];
           volume += k * r[0]; vector[0] += k * r[1]; vector[1] += k * r[2]; vector[2] += k * r[3];
         }
       }

@@ -272,7 +272,7 @@ test('a mixed corner with unequal radii builds or names the change', () => {
     meets(built);
     assert.ok(bulge(built) <= SLACK, `${radii} bulge ${bulge(built)}`);
   }
-  const over = ell({ radii: [6, 6, 10] });
+  const over = ell({ radii: [10, 10, 0.25] });
   assert.equal(over.ok, false);
   assert.match(over.reason, /bring the three radii closer/);
 });
@@ -311,13 +311,13 @@ test('unequal Smooth radii do not dent', () => {
   }
 });
 
-// Two small Smooth rounds beside one twice as wide: no setback or net gets the
-// face under the slack, and the circular pair does.
-test('10/5/5 builds with circular rounds and is refused with Smooth ones', () => {
-  const smooth = corner({ profile: 'smooth', radii: [10, 5, 5] });
-  assert.equal(smooth.ok, false);
-  assert.match(smooth.reason, /would bulge \(1\.\d\d times .* limit 1\.25\) .* bring the three radii closer/);
-  meets(corner({ profile: 'arc', radii: [10, 5, 5] }));
+// Faces at 45 degrees with one round a little under the other two: the circular
+// face curves past the slack on every net, and the Smooth one does not.
+test('10/10/8 at 45 degrees builds with Smooth rounds and is refused with circular ones', () => {
+  const arc = corner({ edges: prism(45), profile: 'arc', radii: [10, 10, 8] });
+  assert.equal(arc.ok, false);
+  assert.match(arc.reason, /would bulge \(\d\.\d\d times .* limit 1\.25\) .* bring the three radii closer/);
+  meets(corner({ edges: prism(45), profile: 'smooth', radii: [10, 10, 8] }));
 });
 
 // Three blends' cut ends on a box corner: the dome lies on them and stands on the
@@ -346,7 +346,7 @@ test('cornerDome domes a corner between three blend ends', () => {
 
 // A solve that ends in a refusal runs every setback and net, some twenty seconds.
 test('a corner too sharp for any net is refused before a solve', () => {
-  for (const [edges, radii] of [[prism(30), [R, R, R]], [prism(38), [R, R, R]], [prism(45), [R, R, R]], [prism(45), [R, R, R / 2]]]) {
+  for (const [edges, radii] of [[prism(30), [R, R, R]], [prism(38), [R, R, R]], [prism(45), [R, R, R / 2]]]) {
     for (const profile of ['arc', 'smooth']) {
       const { out, ms } = cpu(() => g2CornerPatch({ edges, radii, profile }));
       assert.equal(out.ok, false);

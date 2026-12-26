@@ -390,8 +390,11 @@ function nearestFrom(srf, u, v, p) {
     const e = surfacePointAndPartials(srf, u, v), r = sub(p, e.point);
     const a = dot(e.su, e.su), b = dot(e.su, e.sv), c = dot(e.sv, e.sv), x = dot(e.su, r), y = dot(e.sv, r), D = a * c - b * b;
     if (!(D > 1e-12 * a * c)) break;
-    u = Math.max(U[0], Math.min(U[U.length - 1], u + (c * x - b * y) / D));
-    v = Math.max(V[0], Math.min(V[V.length - 1], v + (a * y - b * x) / D));
+    const du = (c * x - b * y) / D, dv = (a * y - b * x) / D;
+    u = Math.max(U[0], Math.min(U[U.length - 1], u + du));
+    v = Math.max(V[0], Math.min(V[V.length - 1], v + dv));
+    // Newton's next step would be the square of this one.
+    if (a * du * du + c * dv * dv <= 1e-14 * dot(r, r)) break;
   }
   return [u, v];
 }
@@ -431,20 +434,28 @@ function sharedRims(fragments) {
     });
   }));
   steps.sort((s, t) => s.x - t.x);
+  // Two steps within reach of each other have their middles within it, so the
+  // partners of one are looked for among the middles beside its own, along a line
+  // that no flat face of a body square to the axes stands across.
+  steps.forEach((s, j) => { s.order = j; s.along = 0.2673 * (s.P[0] + s.Q[0]) + 0.5345 * (s.P[1] + s.Q[1]) + 0.8018 * (s.P[2] + s.Q[2]); });
+  const line = steps.slice().sort((s, t) => s.along - t.along);
+  line.forEach((s, k) => { s.rank = k; });
   const added = new Map();
   for (let j = 0; j < steps.length; j++) {
     const s = steps[j];
     if (s.done) continue;
-    const reach = s.len * RIM_PAIR;
+    const reach = s.len * RIM_PAIR, near = 2 * reach * (1 + 1e-6) + 1e-12 * Math.abs(s.along);
     let best = null, far = reach, way = 0;
-    for (let k = j + 1; k < steps.length && steps[k].x - s.x <= reach; k++) {
-      const t = steps[k];
-      if (t.done || t.i === s.i) continue;
+    // the closest, and of equals the last in x
+    const offer = (t) => {
+      if (t.done || t.i === s.i || t.order < j) return;
       for (const [w, p, q] of [[1, t.P, t.Q], [-1, t.Q, t.P]]) {
         const d = Math.max(length(sub(s.P, p)), length(sub(s.Q, q)));
-        if (d <= far) { far = d; best = t; way = w; }
+        if (d < far || (d === far && (!best || t.order >= best.order))) { far = d; best = t; way = w; }
       }
-    }
+    };
+    for (let k = s.rank + 1; k < line.length && line[k].along - s.along <= near; k++) offer(line[k]);
+    for (let k = s.rank - 1; k >= 0 && s.along - line[k].along <= near; k--) offer(line[k]);
     if (!best) continue;
     s.done = best.done = true;
     if (flat[s.i] && flat[best.i]) continue;
@@ -879,8 +890,10 @@ export function solidBoolean(solidA, solidB, operation, opts = {}) {
     };
   }
   if (r.empty) return { ...r, ...(r.nudged == null ? {} : { nudged: r.nudged * unit }) };
+  const fragments = unframeFaces(r.fragments, unit, [a.homes, b.homes], from);
+  const placed = new Map(r.fragments.map((f, i) => [f.srf, fragments[i].srf])); // the solid's faces stand on the fragments' surfaces
   return {
-    ...r, solid: unframeBrep(r.solid, unit, from), fragments: unframeFaces(r.fragments, unit, [a.homes, b.homes], from), points: r.points.map(out), volume: r.volume * unit ** 3, maxWeld: r.maxWeld * unit,
+    ...r, solid: unframeBrep(r.solid, unit, from, [a.homes, b.homes, placed]), fragments, points: r.points.map(out), volume: r.volume * unit ** 3, maxWeld: r.maxWeld * unit,
     ...(r.nudged == null ? {} : { nudged: r.nudged * unit }),
   };
 }
@@ -1007,7 +1020,7 @@ function solveBoolean(solidA, solidB, operation, sweep, apart = false) {
   // Whatever was joined on the way, no face may stand further from a corner it names
   // than the document can tell.
   const held = heldWithin(fragments, cut.nodes.points);
-  if (!(held <= cut.nodes.most * (1 + 1e-9))) return refuse('the kept faces only meet across more than the document tolerance', place('sew'), { stats: built.res.stats });
+  if (!(held <= cut.nodes.widest * (1 + 1e-9))) return refuse('the kept faces only meet across more than the document tolerance', place('sew'), { stats: built.res.stats });
   const m = measureKept(fragments);
   // Two that share no more than a skin under the tolerance only touch.
   if (operation === 'intersect' && !(m.open <= OPEN_LIMIT && m.volume > 0) && withinSkin(fragments, cut.nodes)) return nothingLeft();
@@ -1023,7 +1036,9 @@ function solveBoolean(solidA, solidB, operation, sweep, apart = false) {
 function unframeSewn(r, unit, homes) {
   if (unit === 1) return r;
   if (!r.ok) return r.edges ? { ...r, edges: unframeEdges(r.edges, unit) } : r;
-  return { ...r, solid: unframeBrep(r.solid, unit), fragments: unframeFaces(r.fragments, unit, homes), volume: r.volume * unit ** 3, maxWeld: r.maxWeld * unit };
+  const fragments = unframeFaces(r.fragments, unit, homes);
+  const placed = new Map(r.fragments.map((f, i) => [f.srf, fragments[i].srf]));
+  return { ...r, solid: unframeBrep(r.solid, unit, null, [homes, placed]), fragments, volume: r.volume * unit ** 3, maxWeld: r.maxWeld * unit };
 }
 
 export function closeFaces(list, out = null, opts = {}) {
@@ -1035,14 +1050,20 @@ export function closeFaces(list, out = null, opts = {}) {
 /**
  * A solid as a Boolean takes it from a file. Where its outlines do not sew as they
  * stand but do once brought together (sewSolid's `mend`), each face carries the
- * brought-together outline; otherwise the solid comes back as it was.
+ * brought-together outline. Where they only sew across tolerant edges (`tolerant`),
+ * the solid also carries `flush`, the distance that took, for the Boolean to work
+ * at. Otherwise it comes back as it was.
  */
 export function mendedOperand(solid, flush) {
   const unit = modelUnit(solid), f = frameSolid(solid, unit), most = givenReach(flush, unit);
   if (most == null || sewInFrame(f.solid, most).ok) return solid;
   const mended = bringTogether(f.solid.faces, MEND_REACH * most, most);
-  if (!mended || !sewInFrame({ ...f.solid, faces: mended }, most).ok) return solid;
-  return { ...solid, faces: solid.faces.map((face, i) => ({ ...face, trimLoop: mended[i].trimLoop, trimHoles: mended[i].trimHoles })) };
+  const outlined = () => ({ ...solid, faces: solid.faces.map((face, i) => ({ ...face, trimLoop: mended[i].trimLoop, trimHoles: mended[i].trimHoles })) });
+  if (mended && sewInFrame({ ...f.solid, faces: mended }, most).ok) return outlined();
+  const sewn = sewSolid(solid, { flush, mend: true, tolerant: true });
+  if (!sewn.ok || !sewn.tolerant) return solid;
+  const far = Math.max(sewn.tolerant, ...solid.faces.map((face) => face.reach ?? 0)) * flush;
+  return { ...(sewn.mended && mended ? outlined() : solid), flush: far };
 }
 
 export function bodyVolume(solid, opts = {}) {
@@ -1066,30 +1087,55 @@ function sizeOf(solid) {
  * surfaces, from up to MEND_REACH times `flush`; `mended` says that was needed.
  * With `opts.tolerant`, what still stays open is sewn across the smallest step of
  * 2 or TOLERANT_REACH times `flush` that closes it, and `gaps` ({ over, widest, at:
- * [{ p, gap }] }) lists where that left a face further than `flush` from its edge. Edges further apart
- * than TOLERANT_REACH times `flush` stay open; the refusal then carries `gap`.
+ * [{ p, gap }] }) lists where that left a face further than `flush` from its edge. A face may carry
+ * `reach`, in multiples of `flush`: how far its file says its edges stand off, sewn across as far.
+ * Edges further apart than TOLERANT_REACH times `flush`, or their faces' reach, stay open; the
+ * refusal then carries `gap`. A refusal carries `open`, the edges open on the faces as given.
+ * To bound a retry: `budgetMs` starts no further step past that long, `fewerThan` tries nothing
+ * more where the faces as given leave no fewer edges open than that, `narrow: false` leaves
+ * out the narrower steps after the widest has failed, and `probe` asks only whether it closes,
+ * so the first step that closes it is the answer.
  */
 export function sewSolid(solid, opts = {}) {
   const unit = modelUnit(solid), f = frameSolid(solid, unit), most = givenReach(opts.flush, unit);
+  const until = opts.budgetMs == null ? Infinity : performance.now() + opts.budgetMs;
   let r = sewInFrame(f.solid, most), mended = null;
-  if (!r.ok && opts.mend && most != null) {
+  // How many edges stand open on the faces as given; null where they fail otherwise.
+  const open = r.ok || !r.edges ? null : r.edges.length;
+  // Given edges to beat, faces that leave no fewer open are not worth another try.
+  const beaten = !r.ok && opts.fewerThan != null && open != null && open >= opts.fewerThan;
+  if (!r.ok && !beaten && opts.mend && most != null) {
     mended = bringTogether(f.solid.faces, MEND_REACH * most, most);
     const again = mended && sewInFrame({ ...f.solid, faces: mended }, most);
     if (again?.ok) r = { ...again, mended: true };
   }
-  if (!r.ok && opts.tolerant && most != null) {
-    // The widest step first: what it cannot close, a narrower one cannot either.
-    const at = (k) => {
-      for (const faces of [f.solid.faces, mended]) {
-        const wide = faces && sewInFrame({ ...f.solid, faces }, k * most * (1 + 1e-9), most);
-        if (wide?.ok) return { ...wide, tolerant: k, mended: faces === mended };
-        if (wide?.out && faces === f.solid.faces) widest = wide;
-      }
-      return null;
-    };
+  if (!r.ok && !beaten && opts.tolerant && most != null) {
     let widest = null;
+    // { ok answer } or { left: edges the step left open, null where it failed otherwise }
+    const at = (k) => {
+      let left = null;
+      for (const faces of [f.solid.faces, mended]) {
+        if (!faces || performance.now() > until) continue;
+        const wide = sewInFrame({ ...f.solid, faces }, k * most * (1 + 1e-9), most);
+        if (wide.ok) return { ok: { ...wide, tolerant: k, mended: faces === mended } };
+        if (faces !== f.solid.faces) continue;
+        left = wide.out ? wide.edges.length : null;
+        if (wide.out && k === TOLERANT_REACH) widest = wide;
+      }
+      return { left };
+    };
+    // Twice over before the widest step, which can run two corners of a small feature together.
     const top = at(TOLERANT_REACH);
-    if (top) r = at(2) ?? top;
+    let close = top.ok;
+    if (close) { if (!opts.probe) close = at(2).ok ?? close; }
+    // Where the widest does not close it, a narrower one can only where the widest
+    // ran corners together: it got further than the faces as given, and left no more
+    // than an edge a face. Each narrower step goes on only while it gets further still.
+    else if (opts.narrow !== false && (top.left == null || (top.left <= f.solid.faces.length && top.left < (open ?? Infinity)))) {
+      const two = at(2);
+      close = two.ok ?? (two.left == null || top.left == null || two.left < top.left ? at(1).ok : undefined);
+    }
+    if (close) r = close;
     else {
       const gap = widest ? openGap(widest.out, sizeOf(f.solid)) * unit : 0;
       if (gap > TOLERANT_REACH * opts.flush) r = { ...r, gap, reason: `edges ${lengthWords(gap)} mm apart; the file's tolerance is ${lengthWords(opts.flush)}` };
@@ -1097,6 +1143,7 @@ export function sewSolid(solid, opts = {}) {
   }
   const { out: _, ...sewn } = r;
   const out = unframeSewn(sewn, unit, f.homes);
+  if (!out.ok) out.open = open;
   if (out.gaps) out.gaps = { over: out.gaps.over * unit, widest: out.gaps.widest * unit, at: out.gaps.at.map((g) => ({ p: framePoint(g.p, unit), gap: g.gap * unit })) };
   return out;
 }
@@ -1135,7 +1182,7 @@ export function closeInFrame(list, out = null, most, over = null) {
   const fragments = cut.fragments.map((f) => ({ ...f, sense: list[f.faceIndex].sense })), built = buildFrom(fragments, out.nodes);
   if (!built.ok) return { ok: false, reason: `the faces do not sew into a closed solid — ${brepVerdict(built.res)}`, edges: built.res.nakedEdgePoints ?? [] };
   const held = heldWithin(fragments, out.nodes.points);
-  if (!(held <= out.nodes.most * (1 + 1e-9))) return { ok: false, reason: 'the faces only meet across more than the document tolerance' };
+  if (!(held <= out.nodes.widest * (1 + 1e-9))) return { ok: false, reason: 'the faces only meet across more than the document tolerance' };
   const m = measureKept(fragments);
   if (!(m.open <= OPEN_LIMIT) || !(m.volume > 0)) return { ok: false, reason: 'the faces join at their edges but do not enclose one space' };
   return { ok: true, solid: built.res.solid, fragments, loopOwner: built.loopOwner, stats: built.res.stats, verdict: brepVerdict(built.res), volume: m.volume, maxWeld: Math.max(out.nodes.applied, held), ...(over == null ? {} : { gaps: { over, widest: Math.max(out.nodes.applied, held), at: cornersOver(fragments, out.nodes.points, over) } }) };
@@ -1177,7 +1224,7 @@ function openGap(out, size) {
 
 /** Faces that already meet all round, drawn either way out, sewn and proved as `closeFaces` does. */
 function sewInFrame(solid, most, over) {
-  const out = outlineSolid(solid, most, over != null);
+  const out = outlineSolid(solid, most, over != null, over);
   if (out.naked.length) return { ok: false, reason: `${out.naked.length} edges have a face on one side only`, edges: out.naked, out };
   const turn = orientFaces(out, (i) => outwardSense(solid, i));
   if (!turn.ok) return turn;
